@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { useTodo } from './TodoContext';
 import type { AgentRuntimeState } from '@/types/todo';
+import { enqueueEvent, processEventQueue } from '@/utils/storage';
 
 const TABBIE_HOSTNAME = "tabbie.local";
 const RECONNECT_INTERVAL = 5000; // Try to reconnect every 5 seconds when disconnected
@@ -33,6 +34,7 @@ interface TabbieContextType {
   triggerTaskCompletion: (taskTitle: string) => void;
   triggerDebug: () => Promise<void>;
   disconnect: () => void;
+  dispatchAgentEvent: (event: AgentEvent) => Promise<void>;
 }
 
 const TabbieContext = createContext<TabbieContextType | undefined>(undefined);
@@ -440,6 +442,29 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     sendAnimation(targetAnimation, taskLabel);
   }, [agentState?.state, lastMusicSyncSignature, musicState, sendAnimation, userData.settings?.agentMode]);
 
+  const dispatchAgentEvent = useCallback(async (event: AgentEvent) => {
+    try {
+      console.log('Dispatching agent event:', event);
+      const success = await sendEventToAgent(event); // Assume sendEventToAgent is the actual dispatch logic
+      if (!success) {
+        console.warn('Event dispatch failed, enqueuing for retry:', event.id);
+        enqueueEvent(event);
+      }
+    } catch (error) {
+      console.error('Error dispatching agent event, enqueuing for retry:', event.id, error);
+      enqueueEvent(event);
+    }
+  }, []);
+
+  // Periodically process the event queue
+  useEffect(() => {
+    const interval = setInterval(() => {
+      processEventQueue(dispatchAgentEvent);
+    }, 10000); // Process queue every 10 seconds
+
+    return () => clearInterval(interval);
+  }, [dispatchAgentEvent]);
+
   const value: TabbieContextType = {
     isConnected,
     isConnecting,
@@ -453,6 +478,7 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     triggerTaskCompletion,
     triggerDebug,
     disconnect,
+    dispatchAgentEvent,
   };
 
   return <TabbieContext.Provider value={value}>{children}</TabbieContext.Provider>;

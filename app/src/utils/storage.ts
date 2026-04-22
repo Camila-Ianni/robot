@@ -36,6 +36,82 @@ export interface PomodoroState {
   } | null;
 }
 
+// Persistent Event Queue Implementation
+
+interface EventQueueItem {
+  id: string; // Unique identifier for deduplication
+  event: AgentEvent;
+  retryCount: number;
+  lastAttempt: number; // Timestamp of the last retry attempt
+}
+
+const EVENT_QUEUE_KEY = 'tabbie_event_queue';
+const MAX_RETRIES = 3;
+const RETRY_BACKOFF = 5000; // 5 seconds
+
+// Load the event queue from localStorage
+export const loadEventQueue = (): EventQueueItem[] => {
+  try {
+    const storedQueue = localStorage.getItem(EVENT_QUEUE_KEY);
+    if (!storedQueue) return [];
+    return JSON.parse(storedQueue, reviveDate) as EventQueueItem[];
+  } catch (error) {
+    console.error('Error loading event queue:', error);
+    return [];
+  }
+};
+
+// Save the event queue to localStorage
+export const saveEventQueue = (queue: EventQueueItem[]): void => {
+  try {
+    localStorage.setItem(EVENT_QUEUE_KEY, JSON.stringify(queue));
+  } catch (error) {
+    console.error('Error saving event queue:', error);
+  }
+};
+
+// Add an event to the queue
+export const enqueueEvent = (event: AgentEvent): void => {
+  const queue = loadEventQueue();
+  if (queue.some(item => item.id === event.id)) {
+    console.warn('Event already in queue, skipping:', event.id);
+    return; // Deduplication
+  }
+  queue.push({ id: event.id, event, retryCount: 0, lastAttempt: 0 });
+  saveEventQueue(queue);
+};
+
+// Process the event queue
+export const processEventQueue = async (dispatch: (event: AgentEvent) => Promise<boolean>): Promise<void> => {
+  const queue = loadEventQueue();
+  const now = Date.now();
+
+  const updatedQueue = await Promise.all(
+    queue.map(async item => {
+      if (item.retryCount >= MAX_RETRIES) {
+        console.error('Max retries reached for event, removing:', item.id);
+        return null; // Remove from queue
+      }
+
+      if (now - item.lastAttempt < RETRY_BACKOFF) {
+        return item; // Skip if backoff time hasn't passed
+      }
+
+      const success = await dispatch(item.event);
+      if (success) {
+        console.log('Event processed successfully, removing from queue:', item.id);
+        return null; // Remove from queue
+      }
+
+      console.warn('Event processing failed, retrying:', item.id);
+      return { ...item, retryCount: item.retryCount + 1, lastAttempt: now };
+    })
+  );
+
+  // Save the updated queue, filtering out nulls (processed events)
+  saveEventQueue(updatedQueue.filter(Boolean) as EventQueueItem[]);
+};
+
 const createDefaultAgentState = (): AgentState => ({
   state: 'idle',
   currentSessionId: null,

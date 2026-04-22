@@ -222,6 +222,45 @@ Asegurar estabilidad, seguridad y experiencia consistente en uso diario.
 ### Criterio de cierre
 - Cumplimiento de SLO interno (latencia, errores, reconexion).
 
+### Fase 7 — Detalle operativo y checklist (ampliado)
+#### Objetivo detallado
+Convertir la plataforma en un sistema resiliente y comprobable para uso diario, con métricas operacionales, seguridad y procesos de recovery.
+
+#### Paso a paso (tareas ejecutables)
+1. Implementar cola local de eventos con persistencia y deduplicacion (idempotencia por eventId).
+2. Añadir reintentos con backoff, circuit breaker y registro de retryCount por evento.
+3. Diseñar modo degradado offline: operaciones de lectura y UX funcionan; operaciones criticas se encolan.
+4. Integrar telemetria: instrumentar latencia por etapa (`capture`, `stt`, `nlu`, `execute`, `response`) y errores por tipo; exportar a un backend (Prometheus/Influx/StatsD).
+5. Configurar dashboards mínimos (latencia P50/P95, error rate, queue depth, connector health).
+6. Definir SLOs y alertas (ej.: error rate < 1%, P95 end-to-end < 2s en local/offline-safe paths).
+7. Implementar pruebas E2E automatizadas para los comandos voice -> intent -> action -> feedback (usar runner headless + fixtures de STT/NLU).
+8. Ejecutar pruebas de carga sobre el pipeline de eventos y medir degradacion; ajustar limites y timeouts.
+9. Revisar y aplicar politicas de retencion/anonimizado; ofrecer export/import cifrado y borrado one-click.
+10. Auditoria de seguridad: dependencias, surface de APIs, manejo de tokens y scopes de conectores.
+11. Pulir UX fisica: animaciones de estado, reconexiones visibles, mensajes de error accionables.
+12. Preparar checklist de lanzamiento: backup, migraciones, feature-flag plan, rollback steps.
+
+#### Entregables (con mapeo a PRs)
+- PR-07a: `agent-event-queue` — implementación de cola y reintentos.
+- PR-07b: `telemetry-and-dashboards` — instrumentation y dashboards básicos.
+- PR-07c: `e2e-voice-tests` — suite E2E con fixtures.
+- PR-07d: `offline-degraded-mode` — UX y comportamiento en offline.
+- PR-07e: `retention-and-export` — export/import cifrado y borrado.
+- PR-07f: `ci-slos-load-tests` — pipeline CI con checks de SLO y carga.
+
+#### Criterios de cierre (medibles)
+- Error rate de comandos críticos < 1% en prueba de integración.
+- P95 end-to-end (local pipeline) < 2s en condiciones normales.
+- Queue retry success rate > 99% tras 3 reintentos configurados.
+- Export/import funciona y borrado prueba completa en < 30s para datasets pequeños.
+- Dashboard con alertas configuradas y runbook para incidentes.
+
+#### Notas de implementación
+- Priorizar idempotencia y observabilidad sobre micro-optimización temprana.
+- Mantener feature flags para nuevas protecciones para permitir rollback rápido.
+- Documentar runbook en `docs/` y añadir tests que validen behaviours clave.
+
+
 ## Backlog funcional minimo por dominio
 ### Voz
 - Captura audio.
