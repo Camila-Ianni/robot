@@ -1,6 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { useTodo } from './TodoContext';
-import type { AgentRuntimeState } from '@/types/todo';
+import type { AgentRuntimeState, AgentEvent } from '@/types/todo';
 import { enqueueEvent, processEventQueue } from '@/utils/storage';
 
 const TABBIE_HOSTNAME = "tabbie.local";
@@ -31,6 +31,7 @@ interface TabbieContextType {
   checkConnection: () => Promise<void>;
   setCustomIP: (ip: string) => void;
   sendAnimation: (animation: string, task?: string, duration?: number) => Promise<boolean>;
+  sendSound: ((sound: string) => Promise<boolean>) | undefined;
   triggerTaskCompletion: (taskTitle: string) => void;
   triggerDebug: () => Promise<void>;
   disconnect: () => void;
@@ -465,6 +466,22 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     return () => clearInterval(interval);
   }, [dispatchAgentEvent]);
 
+  // sendSound: envía string de notas Mochi al buzzer del firmware (/api/sound)
+  const sendSound = useCallback(async (sound: string): Promise<boolean> => {
+    if (!isConnected) return false;
+    try {
+      const response = await fetch(`http://${customIP}/api/sound`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sound }),
+        signal: AbortSignal.timeout(CONNECTION_TIMEOUT),
+      });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }, [isConnected, customIP]);
+
   const value: TabbieContextType = {
     isConnected,
     isConnecting,
@@ -475,6 +492,7 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     checkConnection,
     setCustomIP,
     sendAnimation,
+    sendSound,
     triggerTaskCompletion,
     triggerDebug,
     disconnect,

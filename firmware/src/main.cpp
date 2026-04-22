@@ -132,6 +132,8 @@ void drawDebugInfo();
 void handleDebug();
 void handleReset();
 void handleServoTest();
+void handleSound();
+void playMochiSound(const String& soundStr);
 void checkDebugButton();
 void prepareWiFiForRetry(unsigned long delayMs = 0);
 void onWiFiConnectionFailure(const String& reason);
@@ -485,6 +487,8 @@ void setupWebServer() {
   server.on("/api/reset", HTTP_OPTIONS, handleCORS);
   server.on("/api/servo", HTTP_POST, handleServoTest);
   server.on("/api/servo", HTTP_OPTIONS, handleCORS);
+  server.on("/api/sound", HTTP_POST, handleSound);
+  server.on("/api/sound", HTTP_OPTIONS, handleCORS);
   server.on("/wifi", HTTP_GET, handleWiFiSettings);
   server.on("/wifi", HTTP_POST, handleWiFiConfig);
   
@@ -890,6 +894,84 @@ void handleServoTest() {
   } else {
     server.send(400, "application/json", "{\"error\":\"No position specified\"}");
   }
+}
+
+// ============================================================
+// MOCHI SOUND ENGINE - plays note string via buzzer on GPIO 25
+// Format: "NOTE DUR GAP NOTE DUR GAP ..."
+// Example: "E5 100 20 G5 100 20 C6 200 50"
+// ============================================================
+#define BUZZER_PIN 25
+
+struct MochiNote { const char* name; int freq; };
+static const MochiNote MOCHI_NOTE_TABLE[] = {
+  {"C4",262},{"CS4",277},{"D4",294},{"DS4",311},{"E4",330},
+  {"F4",349},{"FS4",370},{"G4",392},{"GS4",415},{"A4",440},
+  {"AS4",466},{"B4",494},
+  {"C5",523},{"CS5",554},{"D5",587},{"DS5",622},{"E5",659},
+  {"F5",698},{"FS5",740},{"G5",784},{"GS5",831},{"A5",880},
+  {"AS5",932},{"B5",988},
+  {"C6",1047},{"D6",1175},{"E6",1319},{"G6",1568},
+  {"",0}
+};
+
+int getMochiNoteFreq(const String& note) {
+  for (int i = 0; MOCHI_NOTE_TABLE[i].freq != 0; i++) {
+    if (note == MOCHI_NOTE_TABLE[i].name) return MOCHI_NOTE_TABLE[i].freq;
+  }
+  return 0;
+}
+
+void playMochiSound(const String& soundStr) {
+  String s = soundStr;
+  s.trim();
+  while (s.length() > 0) {
+    int sp1 = s.indexOf(' ');
+    if (sp1 < 0) break;
+    String note = s.substring(0, sp1);
+    s = s.substring(sp1 + 1); s.trim();
+    int sp2 = s.indexOf(' ');
+    int dur = (sp2 < 0) ? s.toInt() : s.substring(0, sp2).toInt();
+    if (sp2 < 0) { s = ""; } else { s = s.substring(sp2 + 1); s.trim(); }
+    int sp3 = s.indexOf(' ');
+    int gap = 0;
+    if (s.length() > 0) {
+      gap = (sp3 < 0) ? s.toInt() : s.substring(0, sp3).toInt();
+      if (sp3 < 0) { s = ""; } else { s = s.substring(sp3 + 1); s.trim(); }
+    }
+    int freq = getMochiNoteFreq(note);
+    if (freq > 0 && dur > 0) {
+      tone(BUZZER_PIN, freq, dur);
+      delay(dur);
+      noTone(BUZZER_PIN);
+    }
+    if (gap > 0) delay(gap);
+  }
+}
+
+void handleSound() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Content-Type", "application/json");
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"error\":\"No body\"}");
+    return;
+  }
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, server.arg("plain"));
+  if (err) {
+    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    return;
+  }
+  if (!doc.containsKey("sound")) {
+    server.send(400, "application/json", "{\"error\":\"Missing sound field\"}");
+    return;
+  }
+  String soundStr = doc["sound"].as<String>();
+  Serial.print("\xF0\x9F\x94\x8A Playing Mochi sound: ");
+  Serial.println(soundStr);
+  server.send(200, "application/json", "{\"success\":true}");
+  // Play after responding so HTTP doesn't timeout
+  playMochiSound(soundStr);
 }
 
 void updateDisplay() {
