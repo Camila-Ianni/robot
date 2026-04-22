@@ -57,7 +57,20 @@ Archivos clave:
 - app/src/types/todo.ts
 - app/src/utils/storage.ts
 
-## 2026-04-21 - Fase 6 completada (Plugin/Connector SDK)
+## 2026-04-22 - Fase 5 completada (News and World Briefing)
+- Se habilito el resumen de noticias con feeds RSS reales y priorizacion por temas favoritos.
+- Se implementaron intents `daily_briefing` y `news_about_topic` con trazabilidad de acciones y memoria de ultimo fetch.
+- Se persistio el estado de noticias en `UserData` y se expuso salud del conector en Settings.
+- La Fase 5 queda lista como bloque previo al SDK de conectores.
+
+Archivos clave:
+- app/src/lib/news.ts
+- app/src/contexts/TodoContext.tsx
+- app/src/components/SettingsPage.tsx
+- app/src/types/todo.ts
+- app/src/utils/storage.ts
+
+## 2026-04-22 - Fase 6 completada (Plugin/Connector SDK)
 - Se definio un SDK interno de conectores con interfaz de tool estandar (`name`, `description`, `permissions`, `execute`) y registro dinamico por intents.
 - Se publicaron tres conectores de ejemplo (`calendar`, `music`, `news`) conectados al runtime actual sin hardcodear la resolucion en el core del agente.
 - Se agregaron politicas de permisos por tool y health checks persistidos para cada conector, con migracion de `schemaVersion` a 4.
@@ -70,5 +83,17 @@ Archivos clave:
 - app/src/types/todo.ts
 - app/src/utils/storage.ts
 
-## Siguientes fases
-- Fase 5 (News and World Briefing): pendiente de integracion de fuentes.
+## 2026-04-22 - Fase 7 en progreso (Hardening y Producción)
+- Se inicia la fase de estabilización y optimización para uso continuo.
+- Objetivos principales:
+  - Colas de eventos con reintentos idempotentes.
+  - Modo degradado offline para acciones no críticas.
+  - Telemetría: latencia, errores, disponibilidad de conectores.
+  - Políticas de retención/borrado de datos.
+  - Pruebas E2E de comandos de voz principales.
+  - Pulido UX física: animaciones de espera, error, éxito y reconexión.
+
+Archivos clave:
+- app/src/contexts/TodoContext.tsx
+- app/src/utils/storage.ts
+- app/src/components/SettingsPage.tsx
