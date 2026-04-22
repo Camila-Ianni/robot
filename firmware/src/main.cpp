@@ -62,6 +62,10 @@ Preferences preferences;
 // Current state
 String currentAnimation = "startup";
 String currentTask = "";
+String lastRequestedState = "idle";
+String lastCommandId = "";
+unsigned long lastCommandTs = 0;
+unsigned long lastCommandLatencyMs = 0;
 unsigned long animationStartTime = 0;
 unsigned long startupTime = 0;
 bool hasCompletedStartup = false;
@@ -683,9 +687,13 @@ void handleStatus() {
   JsonDocument doc;
   doc["status"] = wifiStatus;
   doc["animation"] = currentAnimation;
+  doc["requestedState"] = lastRequestedState;
   doc["task"] = currentTask;
   doc["uptime"] = millis();
   doc["setupMode"] = isInSetupMode;
+  doc["lastCommandId"] = lastCommandId;
+  doc["lastCommandTs"] = lastCommandTs;
+  doc["lastAckLatencyMs"] = lastCommandLatencyMs;
   
   if (!isInSetupMode && WiFi.status() == WL_CONNECTED) {
     doc["ip"] = WiFi.localIP().toString();
@@ -758,12 +766,30 @@ void handleAnimation() {
     
     String newAnimation = doc["animation"];
     String newTask = doc["task"];
+    String requestId = doc["requestId"] | "";
     unsigned long durationSeconds = doc["duration"] | 0;
     
     if (newAnimation.length() > 0) {
-      currentAnimation = newAnimation;
+      unsigned long requestStart = millis();
+      lastRequestedState = newAnimation;
+
+      // Canonical agent states -> existing animation set (backward compatible)
+      if (newAnimation == "listening" || newAnimation == "thinking" || newAnimation == "executing") {
+        currentAnimation = "focus";
+      } else if (newAnimation == "speaking") {
+        currentAnimation = "break";
+      } else if (newAnimation == "celebrating") {
+        currentAnimation = "love";
+      } else if (newAnimation == "error" || newAnimation == "offline") {
+        currentAnimation = "paused";
+      } else {
+        currentAnimation = newAnimation;
+      }
+
       currentTask = newTask;
       animationStartTime = millis();
+      lastCommandId = requestId;
+      lastCommandTs = animationStartTime;
       
       // KEY: Set flag so servo activates immediately on first loop!
       animationTriggeredViaAPI = true;
@@ -791,12 +817,20 @@ void handleAnimation() {
       
       Serial.print("🎬 Animation set: ");
       Serial.print(currentAnimation);
+      Serial.print(" (requested: ");
+      Serial.print(lastRequestedState);
+      Serial.print(")");
       Serial.println(" (servo will activate on first loop)");
+
+      lastCommandLatencyMs = millis() - requestStart;
       
       JsonDocument response;
       response["success"] = true;
       response["animation"] = currentAnimation;
+      response["requestedState"] = lastRequestedState;
       response["task"] = currentTask;
+      response["requestId"] = lastCommandId;
+      response["ackLatencyMs"] = lastCommandLatencyMs;
       
       String responseStr;
       serializeJson(response, responseStr);

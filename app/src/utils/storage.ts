@@ -1,9 +1,14 @@
-import type { UserData, Category, Task, PomodoroSession, CompletedTask } from '@/types/todo';
+import type { UserData, Category, Task, PomodoroSession, CompletedTask, AgentState, AgentEvent, AgentAction, MemoryFact, MusicState, MusicTrack } from '@/types/todo';
 import { DEFAULT_CATEGORIES, DEFAULT_SETTINGS } from '@/types/todo';
 import { computeTimeLeftSeconds, sanitizePausedSeconds } from '@/utils/pomodoroTime';
 
 const STORAGE_KEY = 'tabbie_user_data';
 const POMODORO_STATE_KEY = 'tabbie_pomodoro_state';
+const AGENT_STATE_KEY = 'tabbie_agent_state';
+const AGENT_EVENTS_KEY = 'tabbie_agent_events';
+const AGENT_ACTIONS_KEY = 'tabbie_agent_actions';
+const MEMORY_FACTS_KEY = 'tabbie_memory_facts';
+const CURRENT_SCHEMA_VERSION = 3;
 
 // Helper function to revive Date objects from JSON
 const reviveDate = (_key: string, value: unknown) => {
@@ -30,6 +35,155 @@ export interface PomodoroState {
     overtimeSeconds: number;
   } | null;
 }
+
+const createDefaultAgentState = (): AgentState => ({
+  state: 'idle',
+  currentSessionId: null,
+  lastEventId: null,
+  updatedAt: new Date(),
+});
+
+const createDefaultMusicTrack = (title: string, artist: string, source: 'local' | 'spotify' = 'local'): MusicTrack => ({
+  id: `${source}_${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${artist.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+  title,
+  artist,
+  source,
+});
+
+const createDefaultMusicState = (provider: 'local' | 'spotify' = 'local'): MusicState => ({
+  provider,
+  playbackMode: provider === 'spotify' ? 'fallback-local' : 'local',
+  isPlaying: false,
+  volume: 50,
+  currentTrack: null,
+  queue: [
+    createDefaultMusicTrack('Focus Loop', 'Tabbie Local'),
+    createDefaultMusicTrack('Warm Signals', 'Tabbie Local'),
+    createDefaultMusicTrack('Desk Sunset', 'Tabbie Local'),
+  ],
+  updatedAt: new Date(),
+});
+
+const migrateUserData = (input: UserData): UserData => {
+  const schemaVersion = input.schemaVersion ?? 1;
+
+  if (schemaVersion >= CURRENT_SCHEMA_VERSION) {
+    return input;
+  }
+
+  return {
+    ...input,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    agentState: input.agentState || createDefaultAgentState(),
+    agentEvents: input.agentEvents || [],
+    agentActions: input.agentActions || [],
+    memoryFacts: input.memoryFacts || [],
+    musicState: input.musicState || createDefaultMusicState(input.settings?.musicProvider || 'local'),
+    settings: {
+      ...DEFAULT_SETTINGS,
+      ...input.settings,
+      agentMode: input.settings?.agentMode ?? true,
+      sttProvider: input.settings?.sttProvider ?? 'browser',
+      localFirst: input.settings?.localFirst ?? true,
+      calendarProvider: input.settings?.calendarProvider ?? 'local',
+      calendarConnected: input.settings?.calendarConnected ?? false,
+      musicProvider: input.settings?.musicProvider ?? 'local',
+      newsProvider: input.settings?.newsProvider ?? 'rss',
+    },
+  };
+};
+
+export const loadAgentState = (): AgentState => {
+  try {
+    const storedState = localStorage.getItem(AGENT_STATE_KEY);
+    if (storedState) {
+      const parsed = JSON.parse(storedState, reviveDate) as AgentState;
+      return {
+        state: parsed.state || 'idle',
+        currentSessionId: parsed.currentSessionId ?? null,
+        lastEventId: parsed.lastEventId ?? null,
+        updatedAt: parsed.updatedAt ? new Date(parsed.updatedAt) : new Date(),
+      };
+    }
+  } catch (error) {
+    console.error('Error loading agent state:', error);
+  }
+
+  return createDefaultAgentState();
+};
+
+export const saveAgentState = (state: AgentState): void => {
+  try {
+    localStorage.setItem(AGENT_STATE_KEY, JSON.stringify(state));
+  } catch (error) {
+    console.error('Error saving agent state:', error);
+  }
+};
+
+export const clearAgentState = (): void => {
+  try {
+    localStorage.removeItem(AGENT_STATE_KEY);
+  } catch (error) {
+    console.error('Error clearing agent state:', error);
+  }
+};
+
+export const loadAgentEvents = (): AgentEvent[] => {
+  try {
+    const stored = localStorage.getItem(AGENT_EVENTS_KEY);
+    if (!stored) return [];
+    return JSON.parse(stored, reviveDate) as AgentEvent[];
+  } catch (error) {
+    console.error('Error loading agent events:', error);
+    return [];
+  }
+};
+
+export const saveAgentEvents = (events: AgentEvent[]): void => {
+  try {
+    localStorage.setItem(AGENT_EVENTS_KEY, JSON.stringify(events));
+  } catch (error) {
+    console.error('Error saving agent events:', error);
+  }
+};
+
+export const loadAgentActions = (): AgentAction[] => {
+  try {
+    const stored = localStorage.getItem(AGENT_ACTIONS_KEY);
+    if (!stored) return [];
+    return JSON.parse(stored, reviveDate) as AgentAction[];
+  } catch (error) {
+    console.error('Error loading agent actions:', error);
+    return [];
+  }
+};
+
+export const saveAgentActions = (actions: AgentAction[]): void => {
+  try {
+    localStorage.setItem(AGENT_ACTIONS_KEY, JSON.stringify(actions));
+  } catch (error) {
+    console.error('Error saving agent actions:', error);
+  }
+};
+
+export const loadMemoryFacts = (): MemoryFact[] => {
+  try {
+    const stored = localStorage.getItem(MEMORY_FACTS_KEY);
+    if (!stored) return [];
+    return JSON.parse(stored, reviveDate) as MemoryFact[];
+  } catch (error) {
+    console.error('Error loading memory facts:', error);
+    return [];
+  }
+};
+
+export const saveMemoryFacts = (facts: MemoryFact[]): void => {
+  try {
+    localStorage.setItem(MEMORY_FACTS_KEY, JSON.stringify(facts));
+  } catch (error) {
+    console.error('Error saving memory facts:', error);
+  }
+};
 
 // Load pomodoro state from localStorage
 export const loadPomodoroState = (): PomodoroState | null => {
@@ -160,15 +314,23 @@ export const loadUserData = (): UserData => {
       });
 
 
-      return {
+      const migrated = migrateUserData({
+        schemaVersion: parsed.schemaVersion,
         categories: uniqueCategories,
         tasks: migratedTasks,
         completedTasks: parsed.completedTasks || [],
         pomodoroSessions: parsed.pomodoroSessions || [],
+        agentState: parsed.agentState || loadAgentState(),
+        agentEvents: parsed.agentEvents || loadAgentEvents(),
+        agentActions: parsed.agentActions || loadAgentActions(),
+        memoryFacts: parsed.memoryFacts || loadMemoryFacts(),
+        musicState: parsed.musicState || createDefaultMusicState(parsed.settings?.musicProvider || 'local'),
         notes: parsed.notes || { global: '', categories: {} },
         settings: { ...DEFAULT_SETTINGS, ...parsed.settings },
         timeBlocks: parsed.timeBlocks || [],
-      };
+      });
+
+      return migrated;
     }
   } catch (error) {
     console.error('Error loading user data:', error);
@@ -176,19 +338,43 @@ export const loadUserData = (): UserData => {
 
   // Return default data if nothing stored or error occurred
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     categories: DEFAULT_CATEGORIES,
     tasks: [],
     completedTasks: [],
     pomodoroSessions: [],
+    agentState: loadAgentState(),
+    agentEvents: [],
+    agentActions: [],
+    memoryFacts: [],
+    musicState: createDefaultMusicState(DEFAULT_SETTINGS.musicProvider),
     notes: { global: '', categories: {} },
     settings: DEFAULT_SETTINGS,
+    timeBlocks: [],
   };
 };
 
 // Save user data to local storage
 export const saveUserData = (userData: UserData): void => {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(userData));
+    const dataToSave: UserData = {
+      ...userData,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+    };
+
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(dataToSave));
+    if (userData.agentState) {
+      saveAgentState(userData.agentState);
+    }
+    if (userData.agentEvents) {
+      saveAgentEvents(userData.agentEvents);
+    }
+    if (userData.agentActions) {
+      saveAgentActions(userData.agentActions);
+    }
+    if (userData.memoryFacts) {
+      saveMemoryFacts(userData.memoryFacts);
+    }
   } catch (error) {
     console.error('Error saving user data:', error);
   }

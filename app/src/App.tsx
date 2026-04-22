@@ -22,7 +22,6 @@ import TasksPage from "@/components/TasksPage"
 import SettingsPage from "@/components/SettingsPage"
 import EventsPage from "@/components/EventsPage"
 import DashboardPage from "@/components/DashboardPage"
-import PomodoroPage from "@/components/PomodoroPage"
 import NotesPage from "@/components/NotesPage"
 import TabbiePage from "@/components/TabbiePage"
 import SchedulePage from "@/components/SchedulePage"
@@ -35,7 +34,7 @@ const ONBOARDING_FORCE_SHOW_KEY = 'tabbie_onboarding_force_show';
 function AppContent() {
   const { userData } = useTodo();
   const { setThemeMode } = useDarkMode();
-  const [currentPage, setCurrentPage] = React.useState<'dashboard' | 'tasks' | 'reminders' | 'events' | 'notifications' | 'pomodoro' | 'notes' | 'activity' | 'timetracking' | 'settings' | 'tabbie' | 'schedule'>('dashboard');
+  const [currentPage, setCurrentPage] = React.useState<'dashboard' | 'tasks' | 'reminders' | 'events' | 'notifications' | 'pomodoro' | 'notes' | 'activity' | 'timetracking' | 'settings' | 'tabbie' | 'schedule' | 'calendar' | 'yourtabbie'>('dashboard');
   const [currentView, setCurrentView] = React.useState<'today' | 'tomorrow' | 'next7days' | 'completed' | string>('next7days');
   const [showOnboarding, setShowOnboarding] = React.useState(false);
 
@@ -70,6 +69,12 @@ function AppContent() {
       }
     }
   }, [userData.tasks.length, userData.completedTasks.length]);
+
+  React.useEffect(() => {
+    if (currentPage === 'pomodoro') {
+      setCurrentPage('dashboard');
+    }
+  }, [currentPage]);
 
   const handleOnboardingComplete = (selectedDesign: 'clean' | 'retro', themeMode: 'light' | 'dark' | 'auto') => {
     // Save onboarding completion flag
@@ -133,9 +138,8 @@ function AppContent() {
                         currentPage === 'tasks' ? 'Tasks' :
                           currentPage === 'schedule' ? 'Schedule' :
                             currentPage === 'events' ? 'Events' :
-                              currentPage === 'pomodoro' ? 'Pomodoro Timer' :
-                                currentPage === 'settings' ? 'Settings' :
-                                  currentPage === 'tabbie' ? 'Tabbie' : 'Dashboard'}
+                              currentPage === 'settings' ? 'Settings' :
+                                currentPage === 'tabbie' ? 'Tabbie' : 'Dashboard'}
                     </BreadcrumbPage>
                   </BreadcrumbItem>
                 </BreadcrumbList>
@@ -160,14 +164,11 @@ function AppContent() {
             ) : currentPage === 'schedule' ? (
               <SchedulePage
                 theme={theme}
-                onNavigateToPomodoro={() => setCurrentPage('pomodoro')}
+                onNavigateToPomodoro={() => setCurrentPage('tasks')}
               />
 
             ) : currentPage === 'events' ? (
               <EventsPage theme={theme} />
-
-            ) : currentPage === 'pomodoro' ? (
-              <PomodoroPage onPageChange={setCurrentPage} theme={theme} />
             ) : currentPage === 'notes' ? (
               <NotesPage onPageChange={setCurrentPage} theme={theme} />
 
@@ -204,9 +205,9 @@ function AppContent() {
                       </div>
 
                       <div className="p-4 bg-card rounded-lg border">
-                        <h3 className="font-semibold mb-2">⏲️ Pomodoro Timer</h3>
+                        <h3 className="font-semibold mb-2">🧠 Agent Memory</h3>
                         <p className="text-sm text-muted-foreground">
-                          Start focused work sessions: "Start pomodoro for [Task]"
+                          Understand context, remember conversations, and suggest next actions
                         </p>
                       </div>
 

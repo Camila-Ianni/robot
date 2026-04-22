@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 import { useTodo } from './TodoContext';
+import type { AgentRuntimeState } from '@/types/todo';
 
 const TABBIE_HOSTNAME = "tabbie.local";
 const RECONNECT_INTERVAL = 5000; // Try to reconnect every 5 seconds when disconnected
@@ -15,7 +16,7 @@ interface TabbieStatus {
   ip: string;
 }
 
-type TabbieActivityState = 'idle' | 'pomodoro' | 'break' | 'complete' | 'focus' | 'paused';
+type TabbieActivityState = 'idle' | 'pomodoro' | 'break' | 'complete' | 'focus' | 'paused' | 'listening' | 'thinking' | 'executing' | 'speaking' | 'celebrating' | 'music' | 'error' | 'offline';
 
 interface TabbieContextType {
   isConnected: boolean;
@@ -45,7 +46,7 @@ export const useTabbieSync = () => {
 };
 
 export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { userData, pomodoroTimer, currentTaskId } = useTodo();
+  const { userData, agentState, pomodoroTimer, currentTaskId } = useTodo();
 
   const [isConnected, setIsConnected] = useState(false);
   const [isConnecting, setIsConnecting] = useState(false);
@@ -59,6 +60,29 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [activityState, setActivityState] = useState<TabbieActivityState>('idle');
   const [isPlayingCompletionAnimation, setIsPlayingCompletionAnimation] = useState(false);
   const [lastSyncedAnimation, setLastSyncedAnimation] = useState<string | null>(null);
+  const [lastMusicSyncSignature, setLastMusicSyncSignature] = useState<string | null>(null);
+
+  const mapAgentStateToAnimation = useCallback((state: AgentRuntimeState): { animation: string; label: TabbieActivityState } => {
+    switch (state) {
+      case 'listening':
+        return { animation: 'focus', label: 'listening' };
+      case 'thinking':
+        return { animation: 'focus', label: 'thinking' };
+      case 'executing':
+        return { animation: 'focus', label: 'executing' };
+      case 'speaking':
+        return { animation: 'break', label: 'speaking' };
+      case 'celebrating':
+        return { animation: 'love', label: 'celebrating' };
+      case 'error':
+        return { animation: 'paused', label: 'error' };
+      case 'offline':
+        return { animation: 'paused', label: 'offline' };
+      case 'idle':
+      default:
+        return { animation: 'idle', label: 'idle' };
+    }
+  }, []);
 
   // Save IP to localStorage when it changes
   useEffect(() => {
@@ -300,6 +324,19 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   // Main synchronization logic - monitor pomodoro state and sync with Tabbie
   useEffect(() => {
+    const agentModeEnabled = userData.settings?.agentMode !== false;
+
+    if (agentModeEnabled && agentState?.state) {
+      const mapped = mapAgentStateToAnimation(agentState.state);
+      setActivityState(mapped.label);
+
+      const needsAgentSync = lastSyncedAnimation !== mapped.animation || (isConnected && tabbieStatus && tabbieStatus.animation !== mapped.animation);
+      if (needsAgentSync) {
+        sendAnimation(mapped.animation, `Agent: ${agentState.state}`);
+      }
+      return;
+    }
+
     // We removed the isConnected check here to allow optimistic updates
     // sendAnimation will handle the connection logic internally
 
@@ -367,6 +404,9 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
     }
   }, [
+    userData.settings?.agentMode,
+    agentState?.state,
+    mapAgentStateToAnimation,
     isConnected,
     tabbieStatus, // Add tabbieStatus dependency to trigger resync checks
     isPlayingCompletionAnimation,
@@ -379,6 +419,26 @@ export const TabbieProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     lastSyncedAnimation,
     sendAnimation
   ]);
+
+  const musicState = userData.musicState;
+
+  useEffect(() => {
+    const agentModeEnabled = userData.settings?.agentMode !== false;
+    if (!agentModeEnabled || !musicState) return;
+    if (agentState?.state && agentState.state !== 'idle') return;
+
+    const signature = `${musicState.provider}:${musicState.playbackMode}:${musicState.isPlaying ? 'playing' : 'paused'}:${musicState.currentTrack?.id || 'none'}:${musicState.volume}`;
+    if (signature === lastMusicSyncSignature) return;
+
+    const targetAnimation = musicState.isPlaying ? 'love' : 'idle';
+    const taskLabel = musicState.isPlaying
+      ? `${musicState.currentTrack?.title || 'Music'}${musicState.currentTrack?.artist ? ` - ${musicState.currentTrack.artist}` : ''}`
+      : 'Music Paused';
+
+    setActivityState(musicState.isPlaying ? 'music' : 'idle');
+    setLastMusicSyncSignature(signature);
+    sendAnimation(targetAnimation, taskLabel);
+  }, [agentState?.state, lastMusicSyncSignature, musicState, sendAnimation, userData.settings?.agentMode]);
 
   const value: TabbieContextType = {
     isConnected,

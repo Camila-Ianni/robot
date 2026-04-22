@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import {
-  Plus, Settings2, X, Clock, Monitor, CheckSquare, BarChart3,
+  Plus, Settings2, X, Monitor, CheckSquare, BarChart3,
   Calendar, Zap, Activity, ChevronDown, ChevronRight,
   Palette, Play, Pause, Square, Coffee, SkipForward,
   BookOpen, Bot
@@ -255,31 +255,6 @@ const CategorySidebar: React.FC<CategorySidebarProps> = ({
               >
                 <Calendar className="w-4 h-4" />
                 <span>Schedule</span>
-              </SidebarMenuButton>
-            </SidebarMenuItem>
-
-            <SidebarMenuItem>
-              <SidebarMenuButton
-                onClick={() => onPageChange('pomodoro')}
-                isActive={currentPage === 'pomodoro'}
-                className={
-                  theme === 'retro' && currentPage === 'pomodoro'
-                    ? "h-12 px-4 !bg-[#ffd4f4] dark:!bg-pink-900/30 text-gray-900 dark:text-gray-100 border-2 border-black dark:border-gray-600 rounded-xl shadow-[4px_4px_0_0_rgba(0,0,0,0.2)] dark:shadow-[4px_4px_0_0_rgba(0,0,0,0.4)] font-black"
-                    : theme === 'retro'
-                      ? "h-12 px-4 border-2 border-transparent hover:bg-[#ffd4f4]/60 dark:hover:bg-pink-900/30 hover:text-gray-900 dark:hover:text-gray-100 hover:border-black dark:hover:border-gray-600 rounded-xl font-bold transition-all"
-                      : ""
-                }
-              >
-                <Clock className="w-4 h-4" />
-                <span>Pomodoro</span>
-                {pomodoroTimer.isRunning && (
-                  <span className={
-                    theme === 'retro'
-                      ? "ml-auto mr-1.5 w-2.5 h-2.5 bg-orange-500 dark:bg-orange-400 border-2 border-black dark:border-white rounded-sm animate-pulse shadow-[1px_1px_0_0_rgba(0,0,0,0.5)]"
-                      : "ml-auto mr-1.5 w-2 h-2 bg-orange-500 rounded-full animate-pulse"
-                  }>
-                  </span>
-                )}
               </SidebarMenuButton>
             </SidebarMenuItem>
 

@@ -16,6 +16,7 @@ interface SettingsPageProps {
 const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clean' }) => {
   const { userData } = useTodo();
   const { themeMode, setThemeMode } = useDarkMode();
+  const musicState = userData.musicState || null;
   const [pomodoroSound, setPomodoroSound] = React.useState(
     userData.settings.pomodoroSound !== undefined ? userData.settings.pomodoroSound : true
   );
@@ -24,6 +25,9 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
   );
   const [workDuration, setWorkDuration] = React.useState(userData.settings.workDuration || 25);
   const [shortBreakDuration, setShortBreakDuration] = React.useState(userData.settings.shortBreakDuration || 5);
+  const [calendarProvider, setCalendarProvider] = React.useState<'local' | 'google'>(userData.settings.calendarProvider || 'local');
+  const [musicProvider, setMusicProvider] = React.useState<'local' | 'spotify'>(userData.settings.musicProvider || 'local');
+  const [newsProvider, setNewsProvider] = React.useState<'rss' | 'api'>(userData.settings.newsProvider || 'rss');
 
   const handlePomodoroSoundChange = (enabled: boolean) => {
     setPomodoroSound(enabled);
@@ -38,6 +42,21 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
   const handleShortBreakDurationChange = (value: number) => {
     setShortBreakDuration(value);
     updateSettings({ shortBreakDuration: value });
+  };
+
+  const handleCalendarProviderChange = (provider: 'local' | 'google') => {
+    setCalendarProvider(provider);
+    updateSettings({ calendarProvider: provider });
+  };
+
+  const handleMusicProviderChange = (provider: 'local' | 'spotify') => {
+    setMusicProvider(provider);
+    updateSettings({ musicProvider: provider });
+  };
+
+  const handleNewsProviderChange = (provider: 'rss' | 'api') => {
+    setNewsProvider(provider);
+    updateSettings({ newsProvider: provider });
   };
 
   const handleResetOnboarding = () => {
@@ -384,6 +403,81 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
                   }>
                     {shortBreakDuration} min
                   </div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className={
+            theme === 'retro'
+              ? "bg-[#ffe0d6]/30 dark:bg-[#ff7b54]/10 border-2 border-black dark:border-white rounded-2xl shadow-[4px_4px_0_0_rgba(0,0,0,0.3)] dark:shadow-[4px_4px_0_0_rgba(255,255,255,0.1)]"
+              : ""
+          }>
+            <CardHeader>
+              <CardTitle className={theme === 'retro' ? "font-bold text-foreground" : ""}>Daily Agents (Fases 3, 4 y 5)</CardTitle>
+              <CardDescription className={theme === 'retro' ? "text-muted-foreground font-medium" : ""}>
+                Configuracion base de conectores para calendario, musica y noticias.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="space-y-2">
+                <label className={theme === 'retro' ? 'text-sm font-bold' : 'text-sm font-medium'}>Calendar Provider</label>
+                <div className="flex gap-2">
+                  <Button variant={calendarProvider === 'local' ? 'default' : 'outline'} size="sm" onClick={() => handleCalendarProviderChange('local')}>Local</Button>
+                  <Button variant={calendarProvider === 'google' ? 'default' : 'outline'} size="sm" onClick={() => handleCalendarProviderChange('google')}>Google</Button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className={theme === 'retro' ? 'text-sm font-bold' : 'text-sm font-medium'}>Music Provider</label>
+                <div className="flex gap-2">
+                  <Button variant={musicProvider === 'local' ? 'default' : 'outline'} size="sm" onClick={() => handleMusicProviderChange('local')}>Local</Button>
+                  <Button variant={musicProvider === 'spotify' ? 'default' : 'outline'} size="sm" onClick={() => handleMusicProviderChange('spotify')}>Spotify</Button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className={theme === 'retro' ? 'text-sm font-bold' : 'text-sm font-medium'}>News Provider</label>
+                <div className="flex gap-2">
+                  <Button variant={newsProvider === 'rss' ? 'default' : 'outline'} size="sm" onClick={() => handleNewsProviderChange('rss')}>RSS</Button>
+                  <Button variant={newsProvider === 'api' ? 'default' : 'outline'} size="sm" onClick={() => handleNewsProviderChange('api')}>API</Button>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className={
+            theme === 'retro'
+              ? "bg-[#d4f1ff]/30 dark:bg-[#00d4ff]/10 border-2 border-black dark:border-white rounded-2xl shadow-[4px_4px_0_0_rgba(0,0,0,0.3)] dark:shadow-[4px_4px_0_0_rgba(255,255,255,0.1)]"
+              : ""
+          }>
+            <CardHeader>
+              <CardTitle className={theme === 'retro' ? "flex items-center gap-2 font-bold text-foreground" : "flex items-center gap-2"}>
+                <Volume2 className="h-5 w-5" />
+                Music Status
+              </CardTitle>
+              <CardDescription className={theme === 'retro' ? "text-muted-foreground font-medium" : ""}>
+                Estado actual del reproductor local-first y fallback cuando Spotify no esta disponible.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="rounded-lg border p-4 bg-background/70 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-semibold">{musicState?.currentTrack ? musicState.currentTrack.title : 'Nada reproduciendose'}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {musicState?.currentTrack ? musicState.currentTrack.artist : 'Usa un comando de voz para iniciar musica.'}
+                    </p>
+                  </div>
+                  <span className="text-xs rounded-full border px-2 py-1 bg-muted/40">
+                    {musicState?.isPlaying ? 'Playing' : 'Paused'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground">
+                  <div>Provider: {musicState?.provider || userData.settings.musicProvider}</div>
+                  <div>Mode: {musicState?.playbackMode || 'local'}</div>
+                  <div>Volume: {musicState?.volume ?? 50}%</div>
+                  <div>Queue: {musicState?.queue?.length || 0} tracks</div>
                 </div>
               </div>
             </CardContent>

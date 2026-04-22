@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import type { UserData, Category, Task, PomodoroSession, CompletedTask, TimeBlock } from '@/types/todo';
+import type { UserData, Category, Task, PomodoroSession, CompletedTask, TimeBlock, AgentState, AgentRuntimeState, AgentEvent, AgentAction, MemoryFact, AgentIntent, AgentIntentName, PendingCalendarAction, MusicState, MusicTrack, NewsState, NewsArticle } from '@/types/todo';
 import { DEFAULT_CATEGORIES } from '@/types/todo';
 import { loadUserData, saveUserData, generateId, loadPomodoroState, savePomodoroState, clearPomodoroState, type PomodoroState } from '@/utils/storage';
 import { computeTimeLeftSeconds, sanitizePausedSeconds } from '@/utils/pomodoroTime';
@@ -12,6 +12,7 @@ type OvertimeAutoPausedState = {
 
 interface TodoContextType {
   userData: UserData;
+  agentState: AgentState;
   selectedCategoryId: string | null;
   currentTaskId: string | null;
   currentTask: Task | null;
@@ -57,6 +58,32 @@ interface TodoContextType {
   // Notes methods
   updateUserNotes: (type: 'global' | 'category', content: string, categoryId?: string) => void;
 
+  // Calendar methods
+  pendingCalendarAction: PendingCalendarAction | null;
+  lastCalendarAction: { summary: string; ts: Date } | null;
+  musicState: MusicState | null;
+  newsState: NewsState | null;
+  requestCalendarMove: (eventId: string, proposedStartTime: number, proposedDate?: string) => { success: boolean; message: string };
+  requestCalendarCancel: (eventId: string) => { success: boolean; message: string };
+  confirmPendingCalendarAction: (alternativeIndex?: number) => Promise<{ success: boolean; message: string }>;
+  cancelPendingCalendarAction: () => void;
+  undoLastCalendarAction: () => void;
+
+  // News methods
+  fetchNews: () => Promise<void>;
+  setNewsBriefingMode: (mode: 'quick' | 'full') => void;
+  addFavoriteTopic: (topic: string) => void;
+  removeFavoriteTopic: (topic: string) => void;
+
+  // Agent methods
+  startAgentSession: () => string;
+  endAgentSession: () => void;
+  dispatchAgentEvent: (event: Omit<AgentEvent, 'id' | 'ts'>) => AgentEvent;
+  recordAgentAction: (action: Omit<AgentAction, 'id' | 'startedAt'>) => AgentAction;
+  processVoiceCommand: (transcript: string, language?: string, confidence?: number) => Promise<{ intent: AgentIntentName; success: boolean; message: string }>;
+  createMemoryFact: (fact: Omit<MemoryFact, 'id' | 'updatedAt'>) => MemoryFact;
+  createDailyRecap: () => string;
+
   // TimeBlock methods
   addTimeBlock: (categoryId: string, dayOfWeek: number, startTime: number, endTime: number, taskId?: string, label?: string, isBusy?: boolean, date?: string) => void;
   updateTimeBlock: (id: string, updates: Partial<TimeBlock>) => void;
@@ -77,7 +104,1306 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [userData, setUserData] = useState<UserData>(loadUserData);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
+  const [pendingCalendarAction, setPendingCalendarAction] = useState<PendingCalendarAction | null>(null);
+  const [lastCalendarRollback, setLastCalendarRollback] = useState<{ summary: string; ts: Date; snapshot: TimeBlock[]; actionId: string } | null>(null);
   const isStoppingRef = useRef(false);
+  const activeSessionRef = useRef<string | null>(null);
+
+  const createDefaultMusicTrack = (title: string, artist: string, source: 'local' | 'spotify' = 'local'): MusicTrack => ({
+    id: `${source}_${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${artist.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
+    title,
+    artist,
+    source,
+  });
+
+  const createDefaultMusicState = (provider: 'local' | 'spotify' = 'local'): MusicState => ({
+    provider,
+    playbackMode: provider === 'spotify' ? 'fallback-local' : 'local',
+    isPlaying: false,
+    volume: 50,
+    currentTrack: null,
+    queue: [
+      createDefaultMusicTrack('Focus Loop', 'Tabbie Local'),
+      createDefaultMusicTrack('Warm Signals', 'Tabbie Local'),
+      createDefaultMusicTrack('Desk Sunset', 'Tabbie Local'),
+    ],
+    updatedAt: new Date(),
+  });
+
+  const createDefaultNewsState = (provider: 'rss' | 'api' = 'rss'): NewsState => ({
+    provider,
+    lastFetchedAt: null,
+    articles: [],
+    favoriteTopics: ['tecnologia', 'ciencia', 'negocios'],
+    briefingMode: 'quick',
+    updatedAt: new Date(),
+  });
+
+  const agentState: AgentState = userData.agentState || {
+    state: 'idle',
+    currentSessionId: null,
+    lastEventId: null,
+    updatedAt: new Date(),
+  };
+
+  const setAgentRuntimeState = (state: AgentRuntimeState, patch: Partial<AgentState> = {}) => {
+    setUserData(prev => ({
+      ...prev,
+      agentState: {
+        ...(prev.agentState || agentState),
+        state,
+        ...patch,
+        updatedAt: new Date(),
+      },
+    }));
+  };
+
+  const startAgentSession = (): string => {
+    const sessionId = `ses_${generateId()}`;
+    activeSessionRef.current = sessionId;
+    setAgentRuntimeState('idle', { currentSessionId: sessionId });
+    return sessionId;
+  };
+
+  const endAgentSession = () => {
+    activeSessionRef.current = null;
+    setAgentRuntimeState('idle', { currentSessionId: null });
+  };
+
+  const dispatchAgentEvent = (event: Omit<AgentEvent, 'id' | 'ts'>): AgentEvent => {
+    const nextEvent: AgentEvent = {
+      ...event,
+      id: `evt_${generateId()}`,
+      ts: new Date(),
+    };
+
+    setUserData(prev => {
+      const events = [...(prev.agentEvents || []), nextEvent];
+      return {
+        ...prev,
+        agentEvents: events,
+        agentState: {
+          ...(prev.agentState || agentState),
+          lastEventId: nextEvent.id,
+          updatedAt: new Date(),
+        },
+      };
+    });
+
+    return nextEvent;
+  };
+
+  const recordAgentAction = (action: Omit<AgentAction, 'id' | 'startedAt'>): AgentAction => {
+    const nextAction: AgentAction = {
+      ...action,
+      id: `act_${generateId()}`,
+      startedAt: new Date(),
+    };
+
+    setUserData(prev => ({
+      ...prev,
+      agentActions: [...(prev.agentActions || []), nextAction],
+    }));
+
+    return nextAction;
+  };
+
+  const createMemoryFact = (fact: Omit<MemoryFact, 'id' | 'updatedAt'>): MemoryFact => {
+    const nextFact: MemoryFact = {
+      ...fact,
+      id: `fact_${generateId()}`,
+      updatedAt: new Date(),
+    };
+
+    setUserData(prev => ({
+      ...prev,
+      memoryFacts: [...(prev.memoryFacts || []), nextFact],
+    }));
+
+    return nextFact;
+  };
+
+  const parseDateFromTranscript = (text: string): string => {
+    const now = new Date();
+
+    if (text.includes('pasado manana') || text.includes('pasado mañana')) {
+      const target = new Date(now);
+      target.setDate(now.getDate() + 2);
+      return target.toISOString().split('T')[0];
+    }
+
+    if (text.includes('manana') || text.includes('mañana')) {
+      const target = new Date(now);
+      target.setDate(now.getDate() + 1);
+      return target.toISOString().split('T')[0];
+    }
+
+    return now.toISOString().split('T')[0];
+  };
+
+  const parseTimeFromTranscript = (text: string): number => {
+    const match = text.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+    if (!match) return 9 * 60;
+
+    const rawHour = Number(match[1]);
+    const minutes = Number(match[2] || '0');
+    const suffix = (match[3] || '').toLowerCase();
+
+    let hour = rawHour;
+    if (suffix === 'pm' && hour < 12) hour += 12;
+    if (suffix === 'am' && hour === 12) hour = 0;
+
+    if (hour > 23 || minutes > 59) return 9 * 60;
+    return hour * 60 + minutes;
+  };
+
+  const parseIntent = (transcript: string): AgentIntent => {
+    const text = transcript.toLowerCase();
+    let name: AgentIntentName = 'unknown';
+    let entities: Record<string, unknown> = {};
+
+    if (text.includes('recordatorio') || text.includes('recuerdame') || text.includes('recuérdame')) {
+      name = 'create_reminder';
+      entities = {
+        title: transcript
+          .replace(/recu[eé]rdame/i, '')
+          .replace(/recordatorio/i, '')
+          .trim() || 'Nuevo recordatorio',
+      };
+    } else if (text.includes('nota') || text.includes('anota') || text.includes('guardar')) {
+      name = 'create_note';
+      entities = {
+        content: transcript
+          .replace(/anota/i, '')
+          .replace(/nota/i, '')
+          .trim() || transcript.trim(),
+      };
+    } else if (text.includes('mueve') || text.includes('reprograma')) {
+      name = 'move_event';
+      const title = transcript
+        .replace(/(mueve|reprograma|evento|reunion|reunión)/gi, '')
+        .replace(/a las?\s*\d{1,2}(:\d{2})?\s*(am|pm)?/gi, '')
+        .trim();
+      entities = {
+        title,
+        date: parseDateFromTranscript(text),
+        startTime: parseTimeFromTranscript(text),
+      };
+    } else if (text.includes('hoy') && (text.includes('agenda') || text.includes('eventos') || text.includes('calendario'))) {
+      name = 'list_today';
+      entities = {
+        date: new Date().toISOString().split('T')[0],
+      };
+    } else if (text.includes('cancela') || text.includes('elimina evento') || text.includes('borrar evento')) {
+      name = 'cancel_event';
+      entities = {
+        title: transcript
+          .replace(/(cancela|elimina evento|borrar evento)/gi, '')
+          .trim(),
+      };
+    } else if (text.includes('agenda') || text.includes('evento') || text.includes('reunion') || text.includes('reunión')) {
+      name = 'create_event';
+      const title = transcript
+        .replace(/(agenda|evento|reunion|reunión|crear|crea)/gi, '')
+        .replace(/(hoy|manana|mañana|pasado manana|pasado mañana)/gi, '')
+        .replace(/a las?\s*\d{1,2}(:\d{2})?\s*(am|pm)?/gi, '')
+        .trim() || 'Nuevo evento';
+      entities = {
+        title,
+        date: parseDateFromTranscript(text),
+        startTime: parseTimeFromTranscript(text),
+        duration: 60,
+      };
+    } else if (text.includes('musica') || text.includes('música') || text.includes('spotify') || text.includes('reproduce')) {
+      if (text.includes('artista')) {
+        name = 'play_artist';
+      } else {
+        name = 'play_song';
+      }
+      entities = { query: transcript };
+    } else if (text.includes('pausa')) {
+      name = 'pause';
+    } else if (text.includes('siguiente')) {
+      name = 'next_track';
+    } else if (text.includes('volumen')) {
+      name = 'set_volume';
+      const volumeMatch = text.match(/(\d{1,3})/);
+      entities = { value: Number(volumeMatch?.[1] || '50') };
+    } else if (text.includes('noticias') || text.includes('resumen de noticias') || text.includes('briefing')) {
+      name = 'daily_briefing';
+    } else if (text.includes('noticia de') || text.includes('noticias de')) {
+      name = 'news_about_topic';
+      entities = { topic: transcript.replace(/noticias? de/gi, '').trim() };
+    }
+
+    return {
+      id: `int_${generateId()}`,
+      ts: new Date(),
+      name,
+      entities,
+      confidence: name === 'unknown' ? 0.4 : 0.86,
+    };
+  };
+
+  const createDailyRecap = (): string => {
+    const events = userData.agentEvents || [];
+    const actions = userData.agentActions || [];
+    const today = new Date().toDateString();
+
+    const todayEvents = events.filter(e => new Date(e.ts).toDateString() === today).length;
+    const todayActions = actions.filter(a => new Date(a.startedAt).toDateString() === today).length;
+
+    return `Recap diario: ${todayEvents} eventos y ${todayActions} acciones registradas.`;
+  };
+
+  const minutesToClock = (minutesValue: number): string => {
+    const hours = Math.floor(minutesValue / 60).toString().padStart(2, '0');
+    const minutes = (minutesValue % 60).toString().padStart(2, '0');
+    return `${hours}:${minutes}`;
+  };
+
+  const findCalendarEventByTitle = (title: string) => {
+    const normalized = title.trim().toLowerCase();
+    if (!normalized) return null;
+
+    return (userData.timeBlocks || []).find(block => {
+      const label = (block.label || '').trim().toLowerCase();
+      return Boolean(block.date) && label.includes(normalized);
+    }) || null;
+  };
+
+  const summarizeCalendarEvent = (block: TimeBlock, fallbackTitle: string) => {
+    return (block.label || fallbackTitle || 'Evento').trim();
+  };
+
+  const normalizeMusicTrack = (track: MusicTrack | null | undefined, fallbackSource: 'local' | 'spotify'): MusicTrack | null => {
+    if (!track) return null;
+    return {
+      id: track.id || createDefaultMusicTrack(track.title, track.artist, track.source || fallbackSource).id,
+      title: track.title || 'Pista sin titulo',
+      artist: track.artist || 'Tabbie',
+      source: track.source || fallbackSource,
+    };
+  };
+
+  const getMusicState = (): MusicState => {
+    const provider = userData.settings.musicProvider || 'local';
+    const current = userData.musicState || createDefaultMusicState(provider);
+    return {
+      provider,
+      playbackMode: current.playbackMode || (provider === 'spotify' ? 'fallback-local' : 'local'),
+      isPlaying: Boolean(current.isPlaying),
+      volume: Math.min(100, Math.max(0, Number(current.volume ?? 50))),
+      currentTrack: normalizeMusicTrack(current.currentTrack, provider),
+      queue: (current.queue || []).map(track => normalizeMusicTrack(track, provider)).filter(Boolean) as MusicTrack[],
+      updatedAt: current.updatedAt ? new Date(current.updatedAt) : new Date(),
+    };
+  };
+
+  const setMusicState = (nextState: MusicState | ((current: MusicState) => MusicState)) => {
+    setUserData(prev => {
+      const currentState = prev.musicState || createDefaultMusicState(prev.settings.musicProvider || 'local');
+      const resolved = typeof nextState === 'function' ? nextState(currentState) : nextState;
+      return {
+        ...prev,
+        musicState: {
+          ...resolved,
+          currentTrack: normalizeMusicTrack(resolved.currentTrack, resolved.provider),
+          queue: (resolved.queue || []).map(track => normalizeMusicTrack(track, resolved.provider)).filter(Boolean) as MusicTrack[],
+          updatedAt: new Date(),
+        },
+      };
+    });
+  };
+
+  const resolveMusicEntities = (transcript: string, intent: AgentIntent) => {
+    const query = String(intent.entities.query || intent.entities.title || transcript).trim();
+    const artist = String(intent.entities.artist || intent.entities.name || '').trim();
+    const volume = Number(intent.entities.value ?? intent.entities.volume ?? 50);
+    return { query, artist, volume };
+  };
+
+  const buildLocalQueue = (primaryTrack: MusicTrack): MusicTrack[] => {
+    const defaults = [
+      createDefaultMusicTrack('Focus Loop', 'Tabbie Local'),
+      createDefaultMusicTrack('Warm Signals', 'Tabbie Local'),
+      createDefaultMusicTrack('Desk Sunset', 'Tabbie Local'),
+    ];
+    return [primaryTrack, ...defaults.filter(track => track.title !== primaryTrack.title)];
+  };
+
+  const createTrackFromIntent = (intent: AgentIntent, transcript: string): MusicTrack => {
+    const { query, artist } = resolveMusicEntities(transcript, intent);
+    const fallbackArtist = artist || (intent.name === 'play_artist' ? query : 'Tabbie Local');
+    const title = intent.name === 'play_artist' ? `${query} Radio` : query;
+    return createDefaultMusicTrack(title || 'Nueva pista', fallbackArtist || 'Tabbie Local', 'local');
+  };
+
+  const getNewsState = (): NewsState => {
+    const provider = userData.settings.newsProvider || 'rss';
+    const current = userData.newsState || createDefaultNewsState(provider);
+    return {
+      provider,
+      lastFetchedAt: current.lastFetchedAt ? new Date(current.lastFetchedAt) : null,
+      articles: current.articles || [],
+      favoriteTopics: current.favoriteTopics || ['tecnologia', 'ciencia', 'negocios'],
+      briefingMode: current.briefingMode || 'quick',
+      updatedAt: current.updatedAt ? new Date(current.updatedAt) : new Date(),
+    };
+  };
+
+  const setNewsState = (nextState: NewsState | ((current: NewsState) => NewsState)) => {
+    setUserData(prev => {
+      const currentState = prev.newsState || createDefaultNewsState(prev.settings.newsProvider || 'rss');
+      const resolved = typeof nextState === 'function' ? nextState(currentState) : nextState;
+      return {
+        ...prev,
+        newsState: {
+          ...resolved,
+          updatedAt: new Date(),
+        },
+      };
+    });
+  };
+
+  const mockNewsArticles: NewsArticle[] = [
+    {
+      id: 'news_1',
+      title: 'Avances en IA: Nuevos modelos mejoran la productividad',
+      summary: 'Los ultimos desarrollos en inteligencia artificial estan transformando la forma en que trabajamos.',
+      source: 'Tech Daily',
+      url: 'https://example.com/news/1',
+      publishedAt: new Date(),
+      category: 'tecnologia',
+    },
+    {
+      id: 'news_2',
+      title: 'Cientificos descubren nuevo metodo de energia renovable',
+      summary: 'Un equipo internacional ha desarrollado una tecnica prometedora para energia solar mas eficiente.',
+      source: 'Science Today',
+      url: 'https://example.com/news/2',
+      publishedAt: new Date(),
+      category: 'ciencia',
+    },
+    {
+      id: 'news_3',
+      title: 'Mercados globales muestran recuperacion sostenida',
+      summary: 'Los indices bursatiles principales registran ganancias por tercer mes consecutivo.',
+      source: 'Business Wire',
+      url: 'https://example.com/news/3',
+      publishedAt: new Date(),
+      category: 'negocios',
+    },
+  ];
+
+  const fetchNews = async (): Promise<void> => {
+    const sessionId = activeSessionRef.current || startAgentSession();
+    const traceId = `trc_${generateId()}`;
+
+    setAgentRuntimeState('executing');
+
+    const action = recordAgentAction({
+      tool: 'news.fetch',
+      status: 'started',
+      args: { provider: userData.settings.newsProvider },
+    });
+
+    try {
+      // Simulamos fetch de noticias (mock hasta implementar proveedor real)
+      await new Promise(resolve => setTimeout(resolve, 800));
+
+      const fetchedArticles = mockNewsArticles.map(article => ({
+        ...article,
+        publishedAt: new Date(),
+      }));
+
+      setNewsState(prev => ({
+        ...prev,
+        articles: fetchedArticles,
+        lastFetchedAt: new Date(),
+      }));
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'completed', completedAt: new Date(), result: { count: fetchedArticles.length } }
+            : a
+        ),
+      }));
+
+      dispatchAgentEvent({
+        type: 'agent.action.completed',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: {
+          actionId: action.id,
+          tool: 'news.fetch',
+          result: { count: fetchedArticles.length },
+        },
+      });
+
+      setAgentRuntimeState('idle');
+    } catch (error) {
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'failed', completedAt: new Date(), error: { code: 'NEWS_FETCH_FAILED', message: 'Error al obtener noticias', retryable: true } }
+            : a
+        ),
+      }));
+
+      setAgentRuntimeState('error');
+    }
+  };
+
+  const setNewsBriefingMode = (mode: 'quick' | 'full'): void => {
+    setNewsState(prev => ({ ...prev, briefingMode: mode }));
+  };
+
+  const addFavoriteTopic = (topic: string): void => {
+    setNewsState(prev => ({
+      ...prev,
+      favoriteTopics: [...new Set([...prev.favoriteTopics, topic.toLowerCase()])],
+    }));
+  };
+
+  const removeFavoriteTopic = (topic: string): void => {
+    setNewsState(prev => ({
+      ...prev,
+      favoriteTopics: prev.favoriteTopics.filter(t => t !== topic.toLowerCase()),
+    }));
+  };
+
+  const generateNewsBriefing = (mode: 'quick' | 'full', topic?: string): string => {
+    const news = getNewsState();
+    let articles = news.articles;
+
+    if (topic) {
+      articles = articles.filter(a => a.category?.toLowerCase() === topic.toLowerCase() || a.title.toLowerCase().includes(topic.toLowerCase()));
+    }
+
+    if (articles.length === 0) {
+      return 'No hay noticias disponibles. Intenta actualizar las noticias primero.';
+    }
+
+    const limit = mode === 'quick' ? 3 : 10;
+    const selectedArticles = articles.slice(0, limit);
+
+    const briefing = selectedArticles.map((article, index) => {
+      return `${index + 1}. ${article.title} (${article.source}) - ${article.summary.substring(0, 80)}...`;
+    }).join('\n');
+
+    return `Resumen de noticias (${mode === 'quick' ? 'rapido' : 'completo'}):\n\n${briefing}\n\nFuentes disponibles: ${selectedArticles.map(a => a.source).join(', ')}`;
+  };
+
+  const findConflictingEvents = (date: string, startTime: number, endTime: number) => {
+    return (userData.timeBlocks || []).filter(block => {
+      if (block.date !== date) return false;
+      return !(endTime <= block.startTime || startTime >= block.endTime);
+    });
+  };
+
+  const suggestAlternativeSlots = (date: string, duration: number): Array<{ start: number; end: number }> => {
+    const dayEvents = (userData.timeBlocks || [])
+      .filter(block => block.date === date)
+      .sort((a, b) => a.startTime - b.startTime);
+
+    const suggestions: Array<{ start: number; end: number }> = [];
+    const workStart = 8 * 60;
+    const workEnd = 18 * 60;
+
+    if (dayEvents.length === 0) {
+      return [{ start: workStart, end: workStart + duration }];
+    }
+
+    let currentTime = workStart;
+    for (const event of dayEvents) {
+      if (currentTime + duration <= event.startTime) {
+        suggestions.push({ start: currentTime, end: currentTime + duration });
+        if (suggestions.length >= 3) break;
+      }
+      currentTime = Math.max(currentTime, event.endTime);
+    }
+
+    if (currentTime + duration <= workEnd && suggestions.length < 3) {
+      suggestions.push({ start: currentTime, end: currentTime + duration });
+    }
+
+    return suggestions.length > 0 ? suggestions : [{ start: workStart, end: workStart + duration }];
+  };
+
+  const queueCalendarAction = ({
+    operation,
+    intent,
+    title,
+    date,
+    startTime,
+    duration,
+    categoryId,
+    eventId,
+    sessionId,
+    traceId,
+  }: {
+    operation: 'create' | 'move' | 'cancel';
+    intent: Extract<AgentIntentName, 'create_event' | 'move_event' | 'cancel_event'>;
+    title: string;
+    date: string;
+    startTime: number;
+    duration: number;
+    categoryId: string;
+    eventId?: string;
+    sessionId: string;
+    traceId: string;
+  }) => {
+    if (pendingCalendarAction) {
+      return { success: false, message: 'Ya tienes una operacion de calendario pendiente. Confirma o cancela la anterior primero.' };
+    }
+
+    const snapshot = [...(userData.timeBlocks || [])];
+    const normalizedDuration = Math.max(15, duration);
+    const endTime = startTime + normalizedDuration;
+
+    const conflicts = operation === 'cancel'
+      ? []
+      : findConflictingEvents(date, startTime, endTime).filter(block => block.id !== eventId);
+
+    const alternatives = operation === 'cancel'
+      ? []
+      : suggestAlternativeSlots(date, normalizedDuration)
+        .filter(slot => slot.start !== startTime || slot.end !== endTime)
+        .map(slot => ({ date, startTime: slot.start, endTime: slot.end }));
+
+    const action = recordAgentAction({
+      tool: `calendar.${operation}`,
+      status: 'started',
+      args: {
+        title,
+        date,
+        startTime,
+        duration: normalizedDuration,
+        categoryId,
+        eventId,
+      },
+    });
+
+    const summary = operation === 'create'
+      ? `Voy a crear ${title} el ${date} a las ${minutesToClock(startTime)}`
+      : operation === 'move'
+        ? `Voy a mover ${title} al ${date} a las ${minutesToClock(startTime)}`
+        : `Voy a cancelar ${title}`;
+
+    const pendingAction: PendingCalendarAction = {
+      id: `cal_${generateId()}`,
+      actionId: action.id,
+      operation,
+      intent,
+      title,
+      date,
+      startTime,
+      duration: normalizedDuration,
+      categoryId,
+      eventId,
+      sessionId,
+      traceId,
+      summary,
+      conflicts: conflicts.map(block => ({
+        id: block.id,
+        title: summarizeCalendarEvent(block, title),
+        date: block.date || date,
+        startTime: block.startTime,
+        endTime: block.endTime,
+      })),
+      alternatives,
+      snapshot,
+    };
+
+    setPendingCalendarAction(pendingAction);
+
+    const conflictSummary = conflicts.length
+      ? ` Conflicto detectado con ${conflicts.map(block => summarizeCalendarEvent(block, title)).join(', ')}.`
+      : '';
+    const alternativeSummary = alternatives.length
+      ? ` Alternativas sugeridas: ${alternatives.map(slot => minutesToClock(slot.startTime)).join(', ')}.`
+      : '';
+
+    dispatchAgentEvent({
+      type: 'agent.action.pending',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: {
+        actionId: action.id,
+        operation,
+        summary,
+        conflicts: pendingAction.conflicts,
+        alternatives,
+      },
+    });
+
+    return {
+      success: false,
+      message: `${summary}. Confirma para continuar.${conflictSummary}${alternativeSummary}`,
+    };
+  };
+
+  const confirmPendingCalendarAction = async (alternativeIndex = 0) => {
+    const pending = pendingCalendarAction;
+    if (!pending) {
+      return { success: false, message: 'No hay una operacion de calendario pendiente.' };
+    }
+
+    const sessionId = pending.sessionId || activeSessionRef.current || startAgentSession();
+    const traceId = `trc_${generateId()}`;
+    const chosenAlternative = pending.alternatives[alternativeIndex] || pending.alternatives[0] || null;
+    const finalDate = pending.conflicts.length > 0 && chosenAlternative ? chosenAlternative.date : pending.date;
+    const finalStartTime = pending.conflicts.length > 0 && chosenAlternative ? chosenAlternative.startTime : pending.startTime;
+    const finalEndTime = pending.conflicts.length > 0 && chosenAlternative ? chosenAlternative.endTime : pending.startTime + pending.duration;
+
+    setAgentRuntimeState('executing');
+
+    let success = true;
+    let resultMessage = '';
+
+    setUserData(prev => {
+      const previousSnapshot = [...(prev.timeBlocks || [])];
+      const nextTimeBlocks = [...previousSnapshot];
+
+      if (pending.operation === 'create') {
+        const categoryId = pending.categoryId || selectedCategoryId || prev.categories[0]?.id || 'work';
+        nextTimeBlocks.push({
+          id: `tb_${generateId()}`,
+          categoryId,
+          dayOfWeek: new Date(`${finalDate}T00:00:00`).getDay(),
+          startTime: finalStartTime,
+          endTime: finalEndTime,
+          label: pending.title,
+          isBusy: true,
+          date: finalDate,
+        });
+
+        resultMessage = pending.conflicts.length > 0 && chosenAlternative
+          ? `Evento creado en alternativa: ${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}.`
+          : `Evento creado: ${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}.`;
+
+        setLastCalendarRollback({
+          summary: `${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}`,
+          ts: new Date(),
+          snapshot: previousSnapshot,
+          actionId: pending.actionId,
+        });
+      } else if (pending.operation === 'move') {
+        const eventIndex = nextTimeBlocks.findIndex(block => block.id === pending.eventId);
+        if (eventIndex < 0) {
+          success = false;
+          resultMessage = 'No encontre el evento que querias mover.';
+        } else {
+          nextTimeBlocks[eventIndex] = {
+            ...nextTimeBlocks[eventIndex],
+            startTime: finalStartTime,
+            endTime: finalEndTime,
+            date: finalDate,
+            dayOfWeek: new Date(`${finalDate}T00:00:00`).getDay(),
+          };
+
+          resultMessage = pending.conflicts.length > 0 && chosenAlternative
+            ? `Evento movido a la alternativa ${finalDate} a las ${minutesToClock(finalStartTime)}.`
+            : `Evento movido a las ${minutesToClock(finalStartTime)} del ${finalDate}.`;
+
+          setLastCalendarRollback({
+            summary: `${pending.title} movido al ${finalDate} a las ${minutesToClock(finalStartTime)}`,
+            ts: new Date(),
+            snapshot: previousSnapshot,
+            actionId: pending.actionId,
+          });
+        }
+      } else {
+        const nextBlocks = nextTimeBlocks.filter(block => block.id !== pending.eventId);
+        if (nextBlocks.length === nextTimeBlocks.length) {
+          success = false;
+          resultMessage = 'No encontre el evento que querias cancelar.';
+        } else {
+          nextTimeBlocks.splice(0, nextTimeBlocks.length, ...nextBlocks);
+          resultMessage = `Evento cancelado: ${pending.title}.`;
+
+          setLastCalendarRollback({
+            summary: `${pending.title} cancelado`,
+            ts: new Date(),
+            snapshot: previousSnapshot,
+            actionId: pending.actionId,
+          });
+        }
+      }
+
+      return {
+        ...prev,
+        timeBlocks: success ? nextTimeBlocks : prev.timeBlocks,
+        agentActions: (prev.agentActions || []).map(action =>
+          action.id === pending.actionId
+            ? success
+              ? { ...action, status: 'completed', completedAt: new Date(), result: { ok: true, date: finalDate, startTime: finalStartTime, endTime: finalEndTime } }
+              : { ...action, status: 'failed', completedAt: new Date(), error: { code: 'CALENDAR_CONFIRM_FAILED', message: resultMessage, retryable: false } }
+            : action
+        ),
+      };
+    });
+
+    setPendingCalendarAction(null);
+
+    if (!success) {
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: resultMessage },
+      });
+      setAgentRuntimeState('idle');
+      return { success: false, message: resultMessage };
+    }
+
+    createMemoryFact({
+      kind: 'schedule',
+      content: pending.operation === 'cancel'
+        ? `${pending.title} cancelado`
+        : `${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}`,
+      confidence: 0.84,
+      tags: ['voice', 'calendar', pending.operation],
+    });
+
+    setAgentRuntimeState('speaking');
+    dispatchAgentEvent({
+      type: 'agent.response.ready',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: { text: resultMessage },
+    });
+    setAgentRuntimeState('idle');
+
+    return { success: true, message: resultMessage };
+  };
+
+  const cancelPendingCalendarAction = () => {
+    const pending = pendingCalendarAction;
+    if (!pending) return;
+
+    setUserData(prev => ({
+      ...prev,
+      agentActions: (prev.agentActions || []).map(action =>
+        action.id === pending.actionId
+          ? { ...action, status: 'failed', completedAt: new Date(), error: { code: 'USER_CANCELLED', message: 'La accion fue cancelada por el usuario', retryable: false } }
+          : action
+      ),
+    }));
+
+    setPendingCalendarAction(null);
+    setAgentRuntimeState('idle');
+  };
+
+  const undoLastCalendarAction = () => {
+    if (!lastCalendarRollback) return;
+
+    const sessionId = activeSessionRef.current || startAgentSession();
+    const traceId = `trc_${generateId()}`;
+    const rollbackAction = recordAgentAction({
+      tool: 'calendar.rollback',
+      status: 'started',
+      args: { actionId: lastCalendarRollback.actionId, summary: lastCalendarRollback.summary },
+    });
+
+    setUserData(prev => ({
+      ...prev,
+      timeBlocks: [...lastCalendarRollback.snapshot],
+      agentActions: (prev.agentActions || []).map(action =>
+        action.id === rollbackAction.id
+          ? { ...action, status: 'completed', completedAt: new Date(), result: { ok: true } }
+          : action
+      ),
+    }));
+
+    dispatchAgentEvent({
+      type: 'agent.response.ready',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: { text: `Rollback aplicado: ${lastCalendarRollback.summary}.` },
+    });
+
+    setLastCalendarRollback(null);
+    setAgentRuntimeState('idle');
+  };
+
+  const processVoiceCommand = async (transcript: string, language = 'es', confidence = 0.9) => {
+    const sessionId = activeSessionRef.current || startAgentSession();
+    const traceId = `trc_${generateId()}`;
+    const normalizedTranscript = transcript.toLowerCase().trim();
+
+    setAgentRuntimeState('listening');
+    dispatchAgentEvent({
+      type: 'agent.input.received',
+      source: 'mic',
+      sessionId,
+      traceId,
+      payload: { transcript, language, confidence },
+    });
+
+    setAgentRuntimeState('thinking');
+
+    if (pendingCalendarAction && /(confirmar|confirma|aceptar|adelante|si|sí|ok)/i.test(normalizedTranscript)) {
+      return confirmPendingCalendarAction();
+    }
+
+    if (pendingCalendarAction && /(cancelar|cancela|descartar|anular|no)/i.test(normalizedTranscript)) {
+      cancelPendingCalendarAction();
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: 'Operacion de calendario cancelada.' },
+      });
+      setAgentRuntimeState('idle');
+      return { intent: 'unknown', success: true, message: 'Operacion de calendario cancelada' };
+    }
+
+    const intent = parseIntent(transcript);
+    dispatchAgentEvent({
+      type: 'agent.intent.detected',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: intent,
+    });
+
+    if (intent.name === 'create_note') {
+      setAgentRuntimeState('executing');
+      const action = recordAgentAction({
+        tool: 'notes.create',
+        status: 'started',
+        args: { content: intent.entities.content },
+      });
+
+      const currentGlobal = userData.notes?.global || '';
+      const content = String(intent.entities.content || transcript).trim();
+      const nextLine = `- ${content}`;
+      updateUserNotes('global', currentGlobal ? `${currentGlobal}\n${nextLine}` : nextLine);
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'completed', completedAt: new Date(), result: { ok: true } }
+            : a
+        ),
+      }));
+
+      createMemoryFact({
+        kind: 'task',
+        content,
+        confidence: 0.78,
+        tags: ['voice', 'note'],
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: 'Listo, guarde la nota.' },
+      });
+      setAgentRuntimeState('idle');
+
+      return { intent: intent.name, success: true, message: 'Nota creada correctamente' };
+    }
+
+    if (intent.name === 'create_reminder') {
+      setAgentRuntimeState('executing');
+      const action = recordAgentAction({
+        tool: 'reminder.create',
+        status: 'started',
+        args: { title: intent.entities.title },
+      });
+
+      const title = String(intent.entities.title || 'Nuevo recordatorio').trim();
+      addTask(title, undefined, 'Creado por comando de voz');
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'completed', completedAt: new Date(), result: { ok: true } }
+            : a
+        ),
+      }));
+
+      createMemoryFact({
+        kind: 'task',
+        content: title,
+        confidence: 0.8,
+        tags: ['voice', 'reminder'],
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: 'Listo, cree el recordatorio.' },
+      });
+      setAgentRuntimeState('idle');
+
+      return { intent: intent.name, success: true, message: 'Recordatorio creado correctamente' };
+    }
+
+    if (intent.name === 'create_event') {
+      const date = String(intent.entities.date || new Date().toISOString().split('T')[0]);
+      const startTime = Number(intent.entities.startTime || 9 * 60);
+      const duration = Number(intent.entities.duration || 60);
+      const title = String(intent.entities.title || 'Nuevo evento').trim();
+      const result = queueCalendarAction({
+        operation: 'create',
+        intent: intent.name,
+        title,
+        date,
+        startTime,
+        duration,
+        categoryId: selectedCategoryId || userData.categories[0]?.id || 'work',
+        sessionId,
+        traceId,
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: result.message },
+      });
+      setAgentRuntimeState('idle');
+      return {
+        intent: intent.name,
+        success: result.success,
+        message: result.message,
+      };
+    }
+
+    if (intent.name === 'move_event') {
+      const title = String(intent.entities.title || '').trim();
+      const eventBlock = findCalendarEventByTitle(title);
+      if (!eventBlock) {
+        setAgentRuntimeState('speaking');
+        dispatchAgentEvent({
+          type: 'agent.response.ready',
+          source: 'system',
+          sessionId,
+          traceId,
+          payload: { text: 'No encontre ese evento para moverlo.' },
+        });
+        setAgentRuntimeState('idle');
+        return { intent: intent.name, success: false, message: 'Evento no encontrado' };
+      }
+
+      const date = String(intent.entities.date || eventBlock.date || new Date().toISOString().split('T')[0]);
+      const startTime = Number(intent.entities.startTime || eventBlock.startTime);
+      const duration = Math.max(15, eventBlock.endTime - eventBlock.startTime);
+      const result = queueCalendarAction({
+        operation: 'move',
+        intent: intent.name,
+        title: summarizeCalendarEvent(eventBlock, title),
+        date,
+        startTime,
+        duration,
+        categoryId: eventBlock.categoryId,
+        eventId: eventBlock.id,
+        sessionId,
+        traceId,
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: result.message },
+      });
+      setAgentRuntimeState('idle');
+      return {
+        intent: intent.name,
+        success: result.success,
+        message: result.message,
+      };
+    }
+
+    if (intent.name === 'list_today') {
+      setAgentRuntimeState('executing');
+      const action = recordAgentAction({
+        tool: 'calendar.list_today',
+        status: 'started',
+      });
+
+      const today = new Date().toISOString().split('T')[0];
+      const events = (userData.timeBlocks || [])
+        .filter(block => block.date === today)
+        .sort((a, b) => a.startTime - b.startTime);
+
+      const summary = events.length
+        ? events.map(block => `${minutesToClock(block.startTime)} ${block.label || 'Evento'}`).join(', ')
+        : 'No tienes eventos para hoy.';
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'completed', completedAt: new Date(), result: { count: events.length } }
+            : a
+        ),
+      }));
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: summary },
+      });
+      setAgentRuntimeState('idle');
+      return { intent: intent.name, success: true, message: summary };
+    }
+
+    if (intent.name === 'cancel_event') {
+      const title = String(intent.entities.title || '').trim();
+      const eventBlock = findCalendarEventByTitle(title);
+      if (!eventBlock) {
+        setAgentRuntimeState('speaking');
+        dispatchAgentEvent({
+          type: 'agent.response.ready',
+          source: 'system',
+          sessionId,
+          traceId,
+          payload: { text: 'No encontre ese evento para cancelarlo.' },
+        });
+        setAgentRuntimeState('idle');
+        return { intent: intent.name, success: false, message: 'Evento no encontrado' };
+      }
+
+      const result = queueCalendarAction({
+        operation: 'cancel',
+        intent: intent.name,
+        title: summarizeCalendarEvent(eventBlock, title),
+        date: eventBlock.date || new Date().toISOString().split('T')[0],
+        startTime: eventBlock.startTime,
+        duration: Math.max(15, eventBlock.endTime - eventBlock.startTime),
+        categoryId: eventBlock.categoryId,
+        eventId: eventBlock.id,
+        sessionId,
+        traceId,
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: result.message },
+      });
+      setAgentRuntimeState('idle');
+      return {
+        intent: intent.name,
+        success: result.success,
+        message: result.message,
+      };
+    }
+
+    if (['play_song', 'play_artist', 'pause', 'next_track', 'set_volume'].includes(intent.name)) {
+      setAgentRuntimeState('executing');
+      const action = recordAgentAction({
+        tool: `music.${intent.name}`,
+        status: 'started',
+        args: intent.entities,
+      });
+
+      const musicProvider = userData.settings.musicProvider || 'local';
+      const currentMusic = getMusicState();
+      const resolvedEntities = resolveMusicEntities(transcript, intent);
+      const fallbackMode = musicProvider === 'spotify' ? 'fallback-local' : 'local';
+
+      let responseMessage = '';
+      let completedResult: Record<string, unknown> = { ok: true };
+
+      if (intent.name === 'set_volume') {
+        const volume = Math.max(0, Math.min(100, Math.round(resolvedEntities.volume)));
+        setMusicState({
+          ...currentMusic,
+          provider: musicProvider,
+          playbackMode: fallbackMode,
+          volume,
+          updatedAt: new Date(),
+        });
+        responseMessage = musicProvider === 'spotify'
+          ? `Volumen ajustado a ${volume}%. No tengo Spotify conectado, pero mantengo el control local.`
+          : `Volumen ajustado a ${volume}%.`;
+        completedResult = { ok: true, volume };
+      } else if (intent.name === 'pause') {
+        if (!currentMusic.currentTrack && !currentMusic.isPlaying) {
+          responseMessage = 'No hay reproduccion activa para pausar.';
+          completedResult = { ok: false, reason: 'nothing-playing' };
+        } else {
+          setMusicState({
+            ...currentMusic,
+            provider: musicProvider,
+            playbackMode: fallbackMode,
+            isPlaying: false,
+            updatedAt: new Date(),
+          });
+          responseMessage = 'Pausa activada.';
+        }
+      } else if (intent.name === 'next_track') {
+        const queue = currentMusic.queue.length > 1 ? currentMusic.queue : buildLocalQueue(currentMusic.currentTrack || createTrackFromIntent(intent, transcript));
+        const [nextTrack, ...restQueue] = queue;
+        if (!nextTrack) {
+          responseMessage = 'No encontre una siguiente pista para reproducir.';
+          completedResult = { ok: false, reason: 'empty-queue' };
+        } else {
+          setMusicState({
+            provider: musicProvider,
+            playbackMode: fallbackMode,
+            isPlaying: true,
+            volume: currentMusic.volume,
+            currentTrack: nextTrack,
+            queue: restQueue.length > 0 ? restQueue : buildLocalQueue(nextTrack).slice(1),
+            updatedAt: new Date(),
+          });
+          responseMessage = musicProvider === 'spotify'
+            ? `Siguiente pista local en cola: ${nextTrack.title}.
+               No tengo Spotify conectado, asi que uso el reproductor local.`
+            : `Siguiente pista: ${nextTrack.title}.`;
+          completedResult = { ok: true, track: nextTrack.title };
+        }
+      } else {
+        const requestedTrack = createTrackFromIntent(intent, transcript);
+        const queue = buildLocalQueue(requestedTrack);
+        setMusicState({
+          provider: musicProvider,
+          playbackMode: fallbackMode,
+          isPlaying: true,
+          volume: currentMusic.volume,
+          currentTrack: requestedTrack,
+          queue: queue.slice(1),
+          updatedAt: new Date(),
+        });
+
+        responseMessage = musicProvider === 'spotify'
+          ? `Spotify no esta conectado, pero reproduzco localmente ${requestedTrack.title} de ${requestedTrack.artist}.`
+          : `Reproduciendo ${requestedTrack.title} de ${requestedTrack.artist}.`;
+        completedResult = { ok: true, track: requestedTrack.title, artist: requestedTrack.artist };
+
+        createMemoryFact({
+          kind: 'preference',
+          content: `${requestedTrack.artist} - ${requestedTrack.title}`,
+          confidence: 0.72,
+          tags: ['voice', 'music', intent.name],
+        });
+      }
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: completedResult.ok ? 'completed' : 'failed', completedAt: new Date(), result: completedResult, error: completedResult.ok ? undefined : { code: 'MUSIC_EMPTY_QUEUE', message: String(completedResult.reason || 'Music action failed'), retryable: false } }
+            : a
+        ),
+      }));
+
+      dispatchAgentEvent({
+        type: 'agent.action.completed',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: {
+          actionId: action.id,
+          tool: `music.${intent.name}`,
+          result: completedResult,
+        },
+      });
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: responseMessage },
+      });
+      setAgentRuntimeState('idle');
+
+      return {
+        intent: intent.name,
+        success: Boolean(completedResult.ok),
+        message: responseMessage,
+      };
+    }
+
+    if (['daily_briefing', 'news_about_topic'].includes(intent.name)) {
+      setAgentRuntimeState('executing');
+
+      const action = recordAgentAction({
+        tool: `news.${intent.name}`,
+        status: 'started',
+        args: { mode: intent.entities.mode || 'quick', topic: intent.entities.topic },
+      });
+
+      // Si no hay noticias, las obtenemos primero
+      const currentNews = getNewsState();
+      if (currentNews.articles.length === 0 || !currentNews.lastFetchedAt) {
+        await fetchNews();
+      }
+
+      const mode = (intent.entities.mode as 'quick' | 'full' || 'quick');
+      const topic = intent.entities.topic as string | undefined;
+      const briefing = generateNewsBriefing(mode, topic);
+
+      setUserData(prev => ({
+        ...prev,
+        agentActions: (prev.agentActions || []).map(a =>
+          a.id === action.id
+            ? { ...a, status: 'completed', completedAt: new Date(), result: { mode, topic, length: briefing.length } }
+            : a
+        ),
+      }));
+
+      setAgentRuntimeState('speaking');
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: briefing },
+      });
+      setAgentRuntimeState('idle');
+
+      return { intent: intent.name, success: true, message: 'Noticias resumidas correctamente' };
+    }
+
+    dispatchAgentEvent({
+      type: 'agent.response.ready',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: { text: 'No entendi la instruccion. Prueba con crear nota, recordatorio o evento de calendario.' },
+    });
+    setAgentRuntimeState('idle');
+    return { intent: intent.name, success: false, message: 'Intencion no soportada en este release' };
+  };
 
   // Initialize pomodoro timer with persisted state
   const [pomodoroTimer, setPomodoroTimer] = useState(() => {
@@ -1439,10 +2765,13 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const value: TodoContextType = {
     userData,
+    agentState,
     selectedCategoryId,
     currentTaskId,
     currentTask: getCurrentTask(),
     pomodoroTimer,
+    pendingCalendarAction,
+    lastCalendarAction: lastCalendarRollback ? { summary: lastCalendarRollback.summary, ts: lastCalendarRollback.ts } : null,
 
     addCategory,
     updateCategory,
@@ -1470,6 +2799,62 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     debugAdd23Minutes,
 
     updateUserNotes,
+
+    requestCalendarMove: (eventId: string, proposedStartTime: number, proposedDate?: string) => {
+      const sessionId = activeSessionRef.current || startAgentSession();
+      const traceId = `trc_${generateId()}`;
+      const eventBlock = getCalendarEventById(eventId);
+
+      if (!eventBlock) {
+        return { success: false, message: 'No encontre el evento que querias mover.' };
+      }
+
+      return queueCalendarAction({
+        operation: 'move',
+        intent: 'move_event',
+        title: summarizeCalendarEvent(eventBlock, 'Evento'),
+        date: proposedDate || eventBlock.date || new Date().toISOString().split('T')[0],
+        startTime: proposedStartTime,
+        duration: Math.max(15, eventBlock.endTime - eventBlock.startTime),
+        categoryId: eventBlock.categoryId,
+        eventId,
+        sessionId,
+        traceId,
+      });
+    },
+    requestCalendarCancel: (eventId: string) => {
+      const sessionId = activeSessionRef.current || startAgentSession();
+      const traceId = `trc_${generateId()}`;
+      const eventBlock = getCalendarEventById(eventId);
+
+      if (!eventBlock) {
+        return { success: false, message: 'No encontre el evento que querias cancelar.' };
+      }
+
+      return queueCalendarAction({
+        operation: 'cancel',
+        intent: 'cancel_event',
+        title: summarizeCalendarEvent(eventBlock, 'Evento'),
+        date: eventBlock.date || new Date().toISOString().split('T')[0],
+        startTime: eventBlock.startTime,
+        duration: Math.max(15, eventBlock.endTime - eventBlock.startTime),
+        categoryId: eventBlock.categoryId,
+        eventId,
+        sessionId,
+        traceId,
+      });
+    },
+    confirmPendingCalendarAction,
+    cancelPendingCalendarAction,
+    undoLastCalendarAction,
+
+    startAgentSession,
+    endAgentSession,
+    dispatchAgentEvent,
+    recordAgentAction,
+    processVoiceCommand,
+    createMemoryFact,
+    createDailyRecap,
 
     addTimeBlock,
     updateTimeBlock,

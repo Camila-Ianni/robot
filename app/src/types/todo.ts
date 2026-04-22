@@ -69,14 +69,181 @@ export interface Notes {
   categories: { [categoryId: string]: string }; // Notes per category
 }
 
+export type AgentRuntimeState =
+  | 'idle'
+  | 'listening'
+  | 'thinking'
+  | 'executing'
+  | 'speaking'
+  | 'celebrating'
+  | 'error'
+  | 'offline';
+
+export type AgentIntentName =
+  | 'unknown'
+  | 'create_note'
+  | 'create_reminder'
+  | 'create_event'
+  | 'move_event'
+  | 'list_today'
+  | 'cancel_event'
+  | 'play_song'
+  | 'play_artist'
+  | 'pause'
+  | 'next_track'
+  | 'set_volume'
+  | 'daily_briefing'
+  | 'news_about_topic';
+
+export interface VoiceInput {
+  id: string;
+  ts: Date;
+  transcript: string;
+  language: string;
+  confidence: number;
+}
+
+export interface AgentIntent {
+  id: string;
+  ts: Date;
+  name: AgentIntentName;
+  entities: Record<string, unknown>;
+  confidence: number;
+}
+
+export interface CalendarConflict {
+  id: string;
+  title: string;
+  date: string;
+  startTime: number;
+  endTime: number;
+}
+
+export interface CalendarAlternativeSlot {
+  date: string;
+  startTime: number;
+  endTime: number;
+}
+
+export interface PendingCalendarAction {
+  id: string;
+  actionId: string;
+  operation: 'create' | 'move' | 'cancel';
+  intent: Extract<AgentIntentName, 'create_event' | 'move_event' | 'cancel_event'>;
+  title: string;
+  date: string;
+  startTime: number;
+  duration: number;
+  categoryId: string;
+  eventId?: string;
+  sessionId: string;
+  traceId: string;
+  summary: string;
+  conflicts: CalendarConflict[];
+  alternatives: CalendarAlternativeSlot[];
+  snapshot: TimeBlock[];
+}
+
+export interface MusicTrack {
+  id: string;
+  title: string;
+  artist: string;
+  source: 'local' | 'spotify';
+}
+
+export interface MusicState {
+  provider: 'local' | 'spotify';
+  playbackMode: 'local' | 'spotify' | 'fallback-local';
+  isPlaying: boolean;
+  volume: number;
+  currentTrack: MusicTrack | null;
+  queue: MusicTrack[];
+  updatedAt: Date;
+}
+
+export interface NewsArticle {
+  id: string;
+  title: string;
+  summary: string;
+  source: string;
+  url: string;
+  publishedAt: Date;
+  category?: string;
+  imageUrl?: string;
+}
+
+export interface NewsState {
+  provider: 'rss' | 'api';
+  lastFetchedAt: Date | null;
+  articles: NewsArticle[];
+  favoriteTopics: string[];
+  briefingMode: 'quick' | 'full'; // quick=1min, full=5min
+  updatedAt: Date;
+}
+
+export interface AgentEvent {
+  id: string;
+  type: string;
+  ts: Date;
+  source: 'ui' | 'mic' | 'omi' | 'robot' | 'system';
+  sessionId: string;
+  traceId: string;
+  payload: Record<string, unknown>;
+}
+
+export interface AgentAction {
+  id: string;
+  tool: string;
+  status: 'started' | 'completed' | 'failed';
+  startedAt: Date;
+  completedAt?: Date;
+  args?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: {
+    code: string;
+    message: string;
+    retryable?: boolean;
+  };
+}
+
+export interface MemoryFact {
+  id: string;
+  kind: 'preference' | 'contact' | 'project' | 'task' | 'schedule' | 'other';
+  content: string;
+  confidence: number;
+  tags: string[];
+  updatedAt: Date;
+}
+
+export interface AgentState {
+  state: AgentRuntimeState;
+  currentSessionId: string | null;
+  lastEventId: string | null;
+  updatedAt: Date;
+}
+
 export interface UserData {
+  schemaVersion?: number;
   categories: Category[];
   tasks: Task[];
   completedTasks: CompletedTask[];
   pomodoroSessions: PomodoroSession[];
+  agentState?: AgentState;
+  agentEvents?: AgentEvent[];
+  agentActions?: AgentAction[];
+  memoryFacts?: MemoryFact[];
+  musicState?: MusicState;
+  newsState?: NewsState;
   timeBlocks: TimeBlock[]; // Weekly schedule templates
   notes?: Notes; // User notes
   settings: {
+    agentMode?: boolean;
+    sttProvider?: 'local' | 'browser' | 'cloud';
+    localFirst?: boolean;
+    calendarProvider?: 'local' | 'google';
+    calendarConnected?: boolean;
+    musicProvider?: 'local' | 'spotify';
+    newsProvider?: 'rss' | 'api';
     workDuration: number; // minutes
     shortBreakDuration: number; // minutes
     longBreakDuration: number; // minutes
@@ -121,6 +288,13 @@ export const DEFAULT_CATEGORIES: Category[] = [
 ];
 
 export const DEFAULT_SETTINGS = {
+  agentMode: true,
+  sttProvider: 'browser' as 'local' | 'browser' | 'cloud',
+  localFirst: true,
+  calendarProvider: 'local' as 'local' | 'google',
+  calendarConnected: false,
+  musicProvider: 'local' as 'local' | 'spotify',
+  newsProvider: 'rss' as 'rss' | 'api',
   workDuration: 30,
   shortBreakDuration: 5,
   longBreakDuration: 10,
