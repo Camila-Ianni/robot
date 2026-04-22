@@ -57,5 +57,18 @@ Archivos clave:
 - app/src/types/todo.ts
 - app/src/utils/storage.ts
 
+## 2026-04-21 - Fase 6 completada (Plugin/Connector SDK)
+- Se definio un SDK interno de conectores con interfaz de tool estandar (`name`, `description`, `permissions`, `execute`) y registro dinamico por intents.
+- Se publicaron tres conectores de ejemplo (`calendar`, `music`, `news`) conectados al runtime actual sin hardcodear la resolucion en el core del agente.
+- Se agregaron politicas de permisos por tool y health checks persistidos para cada conector, con migracion de `schemaVersion` a 4.
+- Se expuso el estado del SDK en `SettingsPage` para revisar salud, tools registradas y permisos activos.
+
+Archivos clave:
+- app/src/lib/connectors.ts
+- app/src/contexts/TodoContext.tsx
+- app/src/components/SettingsPage.tsx
+- app/src/types/todo.ts
+- app/src/utils/storage.ts
+
 ## Siguientes fases
 - Fase 5 (News and World Briefing): pendiente de integracion de fuentes.

@@ -27,6 +27,7 @@ import TabbiePage from "@/components/TabbiePage"
 import SchedulePage from "@/components/SchedulePage"
 import OnboardingModal from "@/components/OnboardingModal"
 import { updateSettings } from "@/utils/storage"
+import { maybeCompleteSpotifyAuth } from "@/lib/spotify"
 
 const ONBOARDING_STORAGE_KEY = 'tabbie_onboarding_completed';
 const ONBOARDING_FORCE_SHOW_KEY = 'tabbie_onboarding_force_show';
@@ -76,6 +77,22 @@ function AppContent() {
     }
   }, [currentPage]);
 
+  React.useEffect(() => {
+    const googleScript = document.createElement('script');
+    googleScript.src = 'https://accounts.google.com/gsi/client';
+    googleScript.async = true;
+    googleScript.defer = true;
+    document.head.appendChild(googleScript);
+
+    maybeCompleteSpotifyAuth().catch(error => {
+      console.error('Spotify auth callback failed', error);
+    });
+
+    return () => {
+      document.head.removeChild(googleScript);
+    };
+  }, []);
+
   const handleOnboardingComplete = (selectedDesign: 'clean' | 'retro', themeMode: 'light' | 'dark' | 'auto') => {
     // Save onboarding completion flag
     localStorage.setItem(ONBOARDING_STORAGE_KEY, 'true');
@@ -112,8 +129,8 @@ function AppContent() {
       <SidebarProvider>
         <Sidebar>
           <CategorySidebar
-            currentPage={currentPage}
-            onPageChange={setCurrentPage}
+            currentPage={currentPage as 'dashboard' | 'tasks' | 'reminders' | 'events' | 'notifications' | 'pomodoro' | 'notes' | 'activity' | 'timetracking' | 'settings' | 'tabbie' | 'schedule'}
+            onPageChange={setCurrentPage as (page: 'dashboard' | 'tasks' | 'reminders' | 'events' | 'notifications' | 'pomodoro' | 'notes' | 'activity' | 'timetracking' | 'settings' | 'tabbie' | 'schedule') => void}
             currentView={currentView}
             onViewChange={setCurrentView}
             theme={theme}

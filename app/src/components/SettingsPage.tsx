@@ -3,7 +3,7 @@ import { ToggleSwitch } from '@/components/ui/toggle-switch';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
 import { Button } from '@/components/ui/button';
-import { Sun, Volume2, RotateCcw, Sparkles, Square, Moon, Clock } from 'lucide-react';
+import { Sun, Volume2, RotateCcw, Sparkles, Square, Moon, Clock, PlugZap, RefreshCcw, Mic, CalendarDays, Brain } from 'lucide-react';
 import { useTodo } from '@/contexts/TodoContext';
 import { updateSettings } from '@/utils/storage';
 import { useDarkMode } from '@/contexts/DarkModeContext';
@@ -13,8 +13,19 @@ interface SettingsPageProps {
   theme?: 'clean' | 'retro';
 }
 
-const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clean' }) => {
-  const { userData } = useTodo();
+const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange: _onPageChange, theme = 'clean' }) => {
+  const {
+    userData,
+    connectorHealth,
+    refreshConnectorHealth,
+    connectGoogleCalendar,
+    connectSpotify,
+    fetchNews,
+    deleteMemoryFact,
+    createDailyRecap,
+    speechState,
+    calendarConnection,
+  } = useTodo();
   const { themeMode, setThemeMode } = useDarkMode();
   const musicState = userData.musicState || null;
   const [pomodoroSound, setPomodoroSound] = React.useState(
@@ -28,6 +39,12 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
   const [calendarProvider, setCalendarProvider] = React.useState<'local' | 'google'>(userData.settings.calendarProvider || 'local');
   const [musicProvider, setMusicProvider] = React.useState<'local' | 'spotify'>(userData.settings.musicProvider || 'local');
   const [newsProvider, setNewsProvider] = React.useState<'rss' | 'api'>(userData.settings.newsProvider || 'rss');
+
+  const connectorStatusTone: Record<string, string> = {
+    healthy: 'bg-emerald-500/10 text-emerald-700 border-emerald-500/30',
+    degraded: 'bg-amber-500/10 text-amber-700 border-amber-500/30',
+    offline: 'bg-rose-500/10 text-rose-700 border-rose-500/30',
+  };
 
   const handlePomodoroSoundChange = (enabled: boolean) => {
     setPomodoroSound(enabled);
@@ -57,6 +74,23 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
   const handleNewsProviderChange = (provider: 'rss' | 'api') => {
     setNewsProvider(provider);
     updateSettings({ newsProvider: provider });
+  };
+
+  const handleConnectGoogle = async () => {
+    const result = await connectGoogleCalendar();
+    window.alert(result.message);
+  };
+
+  const handleConnectSpotify = async () => {
+    const result = await connectSpotify();
+    if (!result.success) {
+      window.alert(result.message);
+    }
+  };
+
+  const handleRefreshNews = async () => {
+    await fetchNews();
+    refreshConnectorHealth();
   };
 
   const handleResetOnboarding = () => {
@@ -295,6 +329,49 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
               : ""
           }>
             <CardHeader>
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <CardTitle className={theme === 'retro' ? "flex items-center gap-2 font-bold text-foreground" : "flex items-center gap-2"}>
+                    <PlugZap className="h-5 w-5" />
+                    Connector SDK
+                  </CardTitle>
+                  <CardDescription className={theme === 'retro' ? "text-muted-foreground font-medium" : ""}>
+                    Registro dinamico, permisos por tool y health checks de calendar, music y news.
+                  </CardDescription>
+                </div>
+                <Button variant="outline" size="sm" onClick={() => refreshConnectorHealth()}>
+                  <RefreshCcw className="h-4 w-4 mr-2" />
+                  Refresh
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {connectorHealth.map(connector => (
+                <div key={connector.connectorId} className="rounded-lg border p-4 bg-background/70 space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-semibold">{connector.displayName}</p>
+                      <p className="text-xs text-muted-foreground">{connector.message}</p>
+                    </div>
+                    <span className={`text-xs rounded-full border px-2 py-1 ${connectorStatusTone[connector.status] || connectorStatusTone.healthy}`}>
+                      {connector.status}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs text-muted-foreground">
+                    <div>Tools: {connector.toolNames.join(', ')}</div>
+                    <div>Permissions: {connector.permissions.join(', ')}</div>
+                  </div>
+                </div>
+              ))}
+            </CardContent>
+          </Card>
+
+          <Card className={
+            theme === 'retro'
+              ? "bg-[#d4f1ff]/30 dark:bg-[#00d4ff]/10 border-2 border-black dark:border-white rounded-2xl shadow-[4px_4px_0_0_rgba(0,0,0,0.3)] dark:shadow-[4px_4px_0_0_rgba(255,255,255,0.1)]"
+              : ""
+          }>
+            <CardHeader>
               <CardTitle className={theme === 'retro' ? "flex items-center gap-2 font-bold text-foreground" : "flex items-center gap-2"}>
                 <Volume2 className="h-5 w-5" />
                 Pomodoro
@@ -426,6 +503,19 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
                   <Button variant={calendarProvider === 'local' ? 'default' : 'outline'} size="sm" onClick={() => handleCalendarProviderChange('local')}>Local</Button>
                   <Button variant={calendarProvider === 'google' ? 'default' : 'outline'} size="sm" onClick={() => handleCalendarProviderChange('google')}>Google</Button>
                 </div>
+                {calendarProvider === 'google' && (
+                  <div className="rounded-lg border p-3 bg-background/70 flex items-center justify-between gap-3">
+                    <div className="text-xs text-muted-foreground">
+                      {calendarConnection?.connected
+                        ? `Conectado${calendarConnection.email ? ` como ${calendarConnection.email}` : ''}`
+                        : 'OAuth de Google pendiente'}
+                    </div>
+                    <Button variant="outline" size="sm" onClick={handleConnectGoogle}>
+                      <CalendarDays className="h-4 w-4 mr-2" />
+                      Conectar
+                    </Button>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -434,6 +524,17 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
                   <Button variant={musicProvider === 'local' ? 'default' : 'outline'} size="sm" onClick={() => handleMusicProviderChange('local')}>Local</Button>
                   <Button variant={musicProvider === 'spotify' ? 'default' : 'outline'} size="sm" onClick={() => handleMusicProviderChange('spotify')}>Spotify</Button>
                 </div>
+                {musicProvider === 'spotify' && (
+                  <div className="rounded-lg border p-3 bg-background/70 flex items-center justify-between gap-3">
+                    <div className="text-xs text-muted-foreground">
+                      {musicState?.playbackMode === 'spotify' ? 'Spotify autenticado y activo.' : 'Spotify pendiente de autenticacion o device activa.'}
+                    </div>
+                    <Button variant="outline" size="sm" onClick={handleConnectSpotify}>
+                      <Volume2 className="h-4 w-4 mr-2" />
+                      Conectar
+                    </Button>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -442,7 +543,37 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
                   <Button variant={newsProvider === 'rss' ? 'default' : 'outline'} size="sm" onClick={() => handleNewsProviderChange('rss')}>RSS</Button>
                   <Button variant={newsProvider === 'api' ? 'default' : 'outline'} size="sm" onClick={() => handleNewsProviderChange('api')}>API</Button>
                 </div>
+                <Button variant="outline" size="sm" onClick={handleRefreshNews}>Actualizar feeds</Button>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card className={
+            theme === 'retro'
+              ? "bg-[#fff3b0]/30 dark:bg-[#ffd700]/10 border-2 border-black dark:border-white rounded-2xl shadow-[4px_4px_0_0_rgba(0,0,0,0.3)] dark:shadow-[4px_4px_0_0_rgba(255,255,255,0.1)]"
+              : ""
+          }>
+            <CardHeader>
+              <CardTitle className={theme === 'retro' ? "flex items-center gap-2 font-bold text-foreground" : "flex items-center gap-2"}>
+                <Mic className="h-5 w-5" />
+                Voice Runtime
+              </CardTitle>
+              <CardDescription className={theme === 'retro' ? "text-muted-foreground font-medium" : ""}>
+                Estado real del STT del navegador y ultima transcripcion.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="rounded-lg border p-4 bg-background/70 grid grid-cols-1 md:grid-cols-2 gap-2 text-sm">
+                <div>Provider: {speechState?.provider || userData.settings.sttProvider}</div>
+                <div>Support: {speechState?.isSupported ? 'Disponible' : 'No disponible'}</div>
+                <div>Status: {speechState?.isListening ? 'Escuchando' : 'Idle'}</div>
+                <div>Error: {speechState?.error || 'Ninguno'}</div>
+              </div>
+              {speechState?.transcript && (
+                <div className="rounded-lg border p-3 bg-background/70 text-sm text-muted-foreground">
+                  Ultima transcripcion: {speechState.transcript}
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -478,7 +609,44 @@ const SettingsPage: React.FC<SettingsPageProps> = ({ onPageChange, theme = 'clea
                   <div>Mode: {musicState?.playbackMode || 'local'}</div>
                   <div>Volume: {musicState?.volume ?? 50}%</div>
                   <div>Queue: {musicState?.queue?.length || 0} tracks</div>
+                  <div>Device: {musicState?.deviceName || 'Sin device activa'}</div>
+                  <div>Source: {musicState?.currentTrack?.source || 'local'}</div>
                 </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className={
+            theme === 'retro'
+              ? "bg-[#d4f1ff]/30 dark:bg-[#00d4ff]/10 border-2 border-black dark:border-white rounded-2xl shadow-[4px_4px_0_0_rgba(0,0,0,0.3)] dark:shadow-[4px_4px_0_0_rgba(255,255,255,0.1)]"
+              : ""
+          }>
+            <CardHeader>
+              <CardTitle className={theme === 'retro' ? "flex items-center gap-2 font-bold text-foreground" : "flex items-center gap-2"}>
+                <Brain className="h-5 w-5" />
+                Memory Panel
+              </CardTitle>
+              <CardDescription className={theme === 'retro' ? "text-muted-foreground font-medium" : ""}>
+                Memoria operativa editable y recap diario visible.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="rounded-lg border p-3 bg-background/70 text-sm text-muted-foreground">
+                {createDailyRecap()}
+              </div>
+              <div className="space-y-2">
+                {(userData.memoryFacts || []).slice(-8).reverse().map(fact => (
+                  <div key={fact.id} className="rounded-lg border p-3 bg-background/70 flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-medium">{fact.content}</p>
+                      <p className="text-xs text-muted-foreground">{fact.kind} · {fact.tags.join(', ') || 'sin tags'}</p>
+                    </div>
+                    <Button variant="outline" size="sm" onClick={() => deleteMemoryFact(fact.id)}>Borrar</Button>
+                  </div>
+                ))}
+                {(userData.memoryFacts || []).length === 0 && (
+                  <p className="text-sm text-muted-foreground">Todavia no hay memorias guardadas.</p>
+                )}
               </div>
             </CardContent>
           </Card>

@@ -1,8 +1,14 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import type { UserData, Category, Task, PomodoroSession, CompletedTask, TimeBlock, AgentState, AgentRuntimeState, AgentEvent, AgentAction, MemoryFact, AgentIntent, AgentIntentName, PendingCalendarAction, MusicState, MusicTrack, NewsState, NewsArticle } from '@/types/todo';
+import type { UserData, Category, Task, PomodoroSession, CompletedTask, TimeBlock, AgentState, AgentRuntimeState, AgentEvent, AgentAction, MemoryFact, AgentIntent, AgentIntentName, PendingCalendarAction, MusicState, MusicTrack, NewsState, ConnectorHealthSnapshot, ConnectorPermission, SpeechCaptureState, CalendarConnectionState } from '@/types/todo';
 import { DEFAULT_CATEGORIES } from '@/types/todo';
 import { loadUserData, saveUserData, generateId, loadPomodoroState, savePomodoroState, clearPomodoroState, type PomodoroState } from '@/utils/storage';
 import { computeTimeLeftSeconds, sanitizePausedSeconds } from '@/utils/pomodoroTime';
+import { collectConnectorHealth, findConnectorForIntent, findToolByIntent, registerConnectorMap, type ConnectorDefinition, type ToolExecutionResult } from '@/lib/connectors';
+import { findRelevantMemoryFacts, buildMemoryRecap } from '@/lib/memory';
+import { fetchRssArticles } from '@/lib/news';
+import { createDefaultConnectorDefinitions } from '@/lib/defaultConnectors';
+import { isGoogleCalendarAvailable, listGoogleCalendarEvents, createGoogleCalendarEvent, updateGoogleCalendarEvent, deleteGoogleCalendarEvent, loadGoogleCalendarSession, requestGoogleCalendarAccess } from '@/lib/googleCalendar';
+import { beginSpotifyAuth, getSpotifyPlaybackState, isSpotifyAvailable, loadSpotifySession, nextSpotifyTrack, pauseSpotifyPlayback, playSpotifyUri, searchSpotifyTracks, setSpotifyVolume } from '@/lib/spotify';
 
 type OvertimeAutoPausedState = {
   sessionType: 'work' | 'shortBreak' | 'longBreak';
@@ -63,11 +69,19 @@ interface TodoContextType {
   lastCalendarAction: { summary: string; ts: Date } | null;
   musicState: MusicState | null;
   newsState: NewsState | null;
+  speechState: SpeechCaptureState | null;
+  calendarConnection: CalendarConnectionState | null;
+  connectorHealth: ConnectorHealthSnapshot[];
   requestCalendarMove: (eventId: string, proposedStartTime: number, proposedDate?: string) => { success: boolean; message: string };
   requestCalendarCancel: (eventId: string) => { success: boolean; message: string };
   confirmPendingCalendarAction: (alternativeIndex?: number) => Promise<{ success: boolean; message: string }>;
   cancelPendingCalendarAction: () => void;
   undoLastCalendarAction: () => void;
+  refreshConnectorHealth: () => ConnectorHealthSnapshot[];
+  connectGoogleCalendar: () => Promise<{ success: boolean; message: string }>;
+  connectSpotify: () => Promise<{ success: boolean; message: string }>;
+  updateSpeechState: (patch: Partial<SpeechCaptureState>) => void;
+  deleteMemoryFact: (factId: string) => void;
 
   // News methods
   fetchNews: () => Promise<void>;
@@ -108,6 +122,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [lastCalendarRollback, setLastCalendarRollback] = useState<{ summary: string; ts: Date; snapshot: TimeBlock[]; actionId: string } | null>(null);
   const isStoppingRef = useRef(false);
   const activeSessionRef = useRef<string | null>(null);
+  const connectorRegistryRef = useRef<Map<string, ConnectorDefinition>>(new Map());
 
   const createDefaultMusicTrack = (title: string, artist: string, source: 'local' | 'spotify' = 'local'): MusicTrack => ({
     id: `${source}_${title.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${artist.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`,
@@ -136,7 +151,25 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     articles: [],
     favoriteTopics: ['tecnologia', 'ciencia', 'negocios'],
     briefingMode: 'quick',
+    lastSources: [],
     updatedAt: new Date(),
+  });
+
+  const createDefaultSpeechState = (provider: 'local' | 'browser' | 'cloud' = 'browser'): SpeechCaptureState => ({
+    provider,
+    isSupported: provider === 'browser' ? Boolean(window.SpeechRecognition || window.webkitSpeechRecognition) : true,
+    isListening: false,
+    transcript: '',
+    error: null,
+    updatedAt: new Date(),
+  });
+
+  const createDefaultCalendarConnection = (provider: 'local' | 'google' = 'local'): CalendarConnectionState => ({
+    provider,
+    connected: false,
+    email: null,
+    expiresAt: null,
+    lastSyncedAt: null,
   });
 
   const agentState: AgentState = userData.agentState || {
@@ -156,6 +189,96 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         updatedAt: new Date(),
       },
     }));
+  };
+
+  const setConnectorHealth = (health: ConnectorHealthSnapshot[]) => {
+    setUserData(prev => ({
+      ...prev,
+      connectorHealth: health,
+    }));
+  };
+
+  const refreshConnectorHealth = (): ConnectorHealthSnapshot[] => {
+    const nextHealth = collectConnectorHealth(connectorRegistryRef.current, userData);
+    setConnectorHealth(nextHealth);
+    return nextHealth;
+  };
+
+  const connectGoogleCalendar = async () => {
+    if (!isGoogleCalendarAvailable()) {
+      return { success: false, message: 'Google Calendar requiere `VITE_GOOGLE_CLIENT_ID` y el script de Google Identity.' };
+    }
+
+    try {
+      const session = await requestGoogleCalendarAccess();
+      setUserData(prev => ({
+        ...prev,
+        calendarConnection: {
+          provider: 'google',
+          connected: true,
+          email: session.email || null,
+          expiresAt: new Date(session.expiresAt),
+          lastSyncedAt: new Date(),
+        },
+        settings: {
+          ...prev.settings,
+          calendarProvider: 'google',
+          calendarConnected: true,
+        },
+      }));
+      return { success: true, message: `Google Calendar conectado${session.email ? ` como ${session.email}` : ''}.` };
+    } catch (error) {
+      return { success: false, message: error instanceof Error ? error.message : 'No se pudo conectar Google Calendar.' };
+    }
+  };
+
+  const connectSpotify = async () => {
+    if (!isSpotifyAvailable()) {
+      return { success: false, message: 'Spotify requiere `VITE_SPOTIFY_CLIENT_ID` configurado.' };
+    }
+
+    try {
+      await beginSpotifyAuth();
+      return { success: true, message: 'Redirigiendo a Spotify para autenticar.' };
+    } catch (error) {
+      return { success: false, message: error instanceof Error ? error.message : 'No se pudo iniciar Spotify OAuth.' };
+    }
+  };
+
+  const getPermissionPolicy = (permission: ConnectorPermission): { allowed: boolean; reason?: string } => {
+    switch (permission) {
+      case 'calendar.read':
+        return { allowed: true };
+      case 'calendar.write':
+        if (userData.settings.calendarProvider === 'google' && !userData.calendarConnection?.connected) {
+          return { allowed: false, reason: 'Google Calendar esta seleccionado, pero la sesion OAuth no esta activa.' };
+        }
+        return { allowed: true };
+      case 'music.control':
+        if (userData.settings.musicProvider === 'spotify' && !loadSpotifySession()) {
+          return { allowed: false, reason: 'Spotify esta seleccionado, pero no hay sesion autenticada.' };
+        }
+        return { allowed: true };
+      case 'news.read':
+        return { allowed: true };
+      default:
+        return { allowed: false, reason: 'Permiso no reconocido.' };
+    }
+  };
+
+  const ensureToolPermissions = (permissions: ConnectorPermission[]): ToolExecutionResult | null => {
+    for (const permission of permissions) {
+      const policy = getPermissionPolicy(permission);
+      if (!policy.allowed) {
+        return {
+          success: false,
+          message: policy.reason || `El permiso ${permission} no esta disponible.`,
+          result: { permission },
+        };
+      }
+    }
+
+    return null;
   };
 
   const startAgentSession = (): string => {
@@ -221,6 +344,24 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }));
 
     return nextFact;
+  };
+
+  const deleteMemoryFact = (factId: string) => {
+    setUserData(prev => ({
+      ...prev,
+      memoryFacts: (prev.memoryFacts || []).filter(fact => fact.id !== factId),
+    }));
+  };
+
+  const updateSpeechState = (patch: Partial<SpeechCaptureState>) => {
+    setUserData(prev => ({
+      ...prev,
+      speechState: {
+        ...(prev.speechState || createDefaultSpeechState(prev.settings.sttProvider || 'browser')),
+        ...patch,
+        updatedAt: new Date(),
+      },
+    }));
   };
 
   const parseDateFromTranscript = (text: string): string => {
@@ -348,12 +489,16 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const createDailyRecap = (): string => {
     const events = userData.agentEvents || [];
     const actions = userData.agentActions || [];
+    const facts = userData.memoryFacts || [];
     const today = new Date().toDateString();
 
     const todayEvents = events.filter(e => new Date(e.ts).toDateString() === today).length;
     const todayActions = actions.filter(a => new Date(a.startedAt).toDateString() === today).length;
+    const recentFacts = facts
+      .filter(fact => new Date(fact.updatedAt).toDateString() === today)
+      .slice(0, 3);
 
-    return `Recap diario: ${todayEvents} eventos y ${todayActions} acciones registradas.`;
+    return `Recap diario: ${todayEvents} eventos, ${todayActions} acciones y ${recentFacts.length} memorias nuevas. ${buildMemoryRecap(recentFacts)}`;
   };
 
   const minutesToClock = (minutesValue: number): string => {
@@ -370,6 +515,10 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const label = (block.label || '').trim().toLowerCase();
       return Boolean(block.date) && label.includes(normalized);
     }) || null;
+  };
+
+  const getCalendarEventById = (eventId: string) => {
+    return (userData.timeBlocks || []).find(block => block.id === eventId) || null;
   };
 
   const summarizeCalendarEvent = (block: TimeBlock, fallbackTitle: string) => {
@@ -396,6 +545,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       volume: Math.min(100, Math.max(0, Number(current.volume ?? 50))),
       currentTrack: normalizeMusicTrack(current.currentTrack, provider),
       queue: (current.queue || []).map(track => normalizeMusicTrack(track, provider)).filter(Boolean) as MusicTrack[],
+      deviceName: current.deviceName || null,
       updatedAt: current.updatedAt ? new Date(current.updatedAt) : new Date(),
     };
   };
@@ -448,6 +598,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       articles: current.articles || [],
       favoriteTopics: current.favoriteTopics || ['tecnologia', 'ciencia', 'negocios'],
       briefingMode: current.briefingMode || 'quick',
+      lastSources: current.lastSources || [],
       updatedAt: current.updatedAt ? new Date(current.updatedAt) : new Date(),
     };
   };
@@ -466,36 +617,6 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
   };
 
-  const mockNewsArticles: NewsArticle[] = [
-    {
-      id: 'news_1',
-      title: 'Avances en IA: Nuevos modelos mejoran la productividad',
-      summary: 'Los ultimos desarrollos en inteligencia artificial estan transformando la forma en que trabajamos.',
-      source: 'Tech Daily',
-      url: 'https://example.com/news/1',
-      publishedAt: new Date(),
-      category: 'tecnologia',
-    },
-    {
-      id: 'news_2',
-      title: 'Cientificos descubren nuevo metodo de energia renovable',
-      summary: 'Un equipo internacional ha desarrollado una tecnica prometedora para energia solar mas eficiente.',
-      source: 'Science Today',
-      url: 'https://example.com/news/2',
-      publishedAt: new Date(),
-      category: 'ciencia',
-    },
-    {
-      id: 'news_3',
-      title: 'Mercados globales muestran recuperacion sostenida',
-      summary: 'Los indices bursatiles principales registran ganancias por tercer mes consecutivo.',
-      source: 'Business Wire',
-      url: 'https://example.com/news/3',
-      publishedAt: new Date(),
-      category: 'negocios',
-    },
-  ];
-
   const fetchNews = async (): Promise<void> => {
     const sessionId = activeSessionRef.current || startAgentSession();
     const traceId = `trc_${generateId()}`;
@@ -509,18 +630,13 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     });
 
     try {
-      // Simulamos fetch de noticias (mock hasta implementar proveedor real)
-      await new Promise(resolve => setTimeout(resolve, 800));
-
-      const fetchedArticles = mockNewsArticles.map(article => ({
-        ...article,
-        publishedAt: new Date(),
-      }));
+      const fetchedArticles = await fetchRssArticles(getNewsState().favoriteTopics);
 
       setNewsState(prev => ({
         ...prev,
         articles: fetchedArticles,
         lastFetchedAt: new Date(),
+        lastSources: [...new Set(fetchedArticles.map(article => article.source))],
       }));
 
       setUserData(prev => ({
@@ -593,11 +709,455 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const selectedArticles = articles.slice(0, limit);
 
     const briefing = selectedArticles.map((article, index) => {
-      return `${index + 1}. ${article.title} (${article.source}) - ${article.summary.substring(0, 80)}...`;
+      return `${index + 1}. ${article.title} (${article.source}) - ${article.summary}\nFuente: ${article.url}`;
     }).join('\n');
 
-    return `Resumen de noticias (${mode === 'quick' ? 'rapido' : 'completo'}):\n\n${briefing}\n\nFuentes disponibles: ${selectedArticles.map(a => a.source).join(', ')}`;
+    return `Resumen de noticias (${mode === 'quick' ? 'rapido' : 'completo'}):\n\n${briefing}\n\nFuentes disponibles: ${selectedArticles.map(a => `${a.source}: ${a.url}`).join(' | ')}`;
   };
+
+  const runCalendarTool = async (intent: AgentIntent, sessionId: string, traceId: string): Promise<ToolExecutionResult> => {
+    if (intent.name === 'create_event') {
+      const date = String(intent.entities.date || new Date().toISOString().split('T')[0]);
+      const startTime = Number(intent.entities.startTime || 9 * 60);
+      const duration = Number(intent.entities.duration || 60);
+      const title = String(intent.entities.title || 'Nuevo evento').trim();
+      const result = queueCalendarAction({
+        operation: 'create',
+        intent: intent.name,
+        title,
+        date,
+        startTime,
+        duration,
+        categoryId: selectedCategoryId || userData.categories[0]?.id || 'work',
+        sessionId,
+        traceId,
+      });
+
+      return {
+        success: true,
+        message: result.message,
+        result: { pendingConfirmation: true, operation: 'create' },
+      };
+    }
+
+    if (intent.name === 'move_event') {
+      const title = String(intent.entities.title || '').trim();
+      const eventBlock = findCalendarEventByTitle(title);
+      if (!eventBlock) {
+        return { success: false, message: 'No encontre ese evento para moverlo.' };
+      }
+
+      const date = String(intent.entities.date || eventBlock.date || new Date().toISOString().split('T')[0]);
+      const startTime = Number(intent.entities.startTime || eventBlock.startTime);
+      const duration = Math.max(15, eventBlock.endTime - eventBlock.startTime);
+      const result = queueCalendarAction({
+        operation: 'move',
+        intent: intent.name,
+        title: summarizeCalendarEvent(eventBlock, title),
+        date,
+        startTime,
+        duration,
+        categoryId: eventBlock.categoryId,
+        eventId: eventBlock.id,
+        sessionId,
+        traceId,
+      });
+
+      return {
+        success: true,
+        message: result.message,
+        result: { pendingConfirmation: true, operation: 'move' },
+      };
+    }
+
+    if (intent.name === 'cancel_event') {
+      const title = String(intent.entities.title || '').trim();
+      const eventBlock = findCalendarEventByTitle(title);
+      if (!eventBlock) {
+        return { success: false, message: 'No encontre ese evento para cancelarlo.' };
+      }
+
+      const result = queueCalendarAction({
+        operation: 'cancel',
+        intent: intent.name,
+        title: summarizeCalendarEvent(eventBlock, title),
+        date: eventBlock.date || new Date().toISOString().split('T')[0],
+        startTime: eventBlock.startTime,
+        duration: Math.max(15, eventBlock.endTime - eventBlock.startTime),
+        categoryId: eventBlock.categoryId,
+        eventId: eventBlock.id,
+        sessionId,
+        traceId,
+      });
+
+      return {
+        success: true,
+        message: result.message,
+        result: { pendingConfirmation: true, operation: 'cancel' },
+      };
+    }
+
+    const action = recordAgentAction({
+      tool: 'calendar.list_today',
+      status: 'started',
+    });
+
+    const today = new Date().toISOString().split('T')[0];
+    const useGoogleCalendar = userData.settings.calendarProvider === 'google' && userData.calendarConnection?.connected;
+    let events = (userData.timeBlocks || [])
+      .filter(block => block.date === today)
+      .sort((a, b) => a.startTime - b.startTime);
+
+    if (useGoogleCalendar) {
+      try {
+        const externalEvents = await listGoogleCalendarEvents(
+          `${today}T00:00:00`,
+          `${today}T23:59:59`
+        );
+        events = externalEvents.map(event => {
+          const start = new Date(event.start);
+          const end = new Date(event.end);
+          return {
+            id: event.id,
+            categoryId: selectedCategoryId || userData.categories[0]?.id || 'work',
+            dayOfWeek: start.getDay(),
+            startTime: start.getHours() * 60 + start.getMinutes(),
+            endTime: end.getHours() * 60 + end.getMinutes(),
+            label: event.summary,
+            isBusy: true,
+            date: today,
+          } satisfies TimeBlock;
+        });
+      } catch (error) {
+        console.error('Google Calendar list_today fallback to local', error);
+      }
+    }
+
+    const summary = events.length
+      ? events.map(block => `${minutesToClock(block.startTime)} ${block.label || 'Evento'}`).join(', ')
+      : 'No tienes eventos para hoy.';
+
+    setUserData(prev => ({
+      ...prev,
+      agentActions: (prev.agentActions || []).map(a =>
+        a.id === action.id
+          ? { ...a, status: 'completed', completedAt: new Date(), result: { count: events.length } }
+          : a
+      ),
+    }));
+
+    return { success: true, message: summary, result: { count: events.length, provider: useGoogleCalendar ? 'google' : 'local' } };
+  };
+
+  const runMusicTool = async (intent: AgentIntent, transcript: string, sessionId: string, traceId: string): Promise<ToolExecutionResult> => {
+    const action = recordAgentAction({
+      tool: `music.${intent.name}`,
+      status: 'started',
+      args: intent.entities,
+    });
+
+    const musicProvider = userData.settings.musicProvider || 'local';
+    const currentMusic = getMusicState();
+    const resolvedEntities = resolveMusicEntities(transcript, intent);
+    const spotifySession = loadSpotifySession();
+    const spotifyEnabled = musicProvider === 'spotify' && Boolean(spotifySession);
+    const fallbackMode = spotifyEnabled ? 'spotify' : musicProvider === 'spotify' ? 'fallback-local' : 'local';
+
+    let responseMessage = '';
+    let completedResult: Record<string, unknown> = { ok: true };
+    let rememberedTrack: MusicTrack | null = null;
+
+    if (intent.name === 'set_volume') {
+      const volume = Math.max(0, Math.min(100, Math.round(resolvedEntities.volume)));
+      if (spotifyEnabled) {
+        try {
+          await setSpotifyVolume(volume);
+        } catch (error) {
+          console.error('Spotify volume failed, using local fallback', error);
+        }
+      }
+      setMusicState({
+        ...currentMusic,
+        provider: musicProvider,
+        playbackMode: fallbackMode,
+        volume,
+        updatedAt: new Date(),
+      });
+      responseMessage = spotifyEnabled
+        ? `Volumen ajustado a ${volume}% en Spotify.`
+        : musicProvider === 'spotify'
+        ? `Volumen ajustado a ${volume}%. No tengo Spotify conectado, pero mantengo el control local.`
+        : `Volumen ajustado a ${volume}%.`;
+      completedResult = { ok: true, volume };
+    } else if (intent.name === 'pause') {
+      if (!currentMusic.currentTrack && !currentMusic.isPlaying) {
+        responseMessage = 'No hay reproduccion activa para pausar.';
+        completedResult = { ok: false, reason: 'nothing-playing' };
+      } else {
+        if (spotifyEnabled) {
+          try {
+            await pauseSpotifyPlayback();
+          } catch (error) {
+            console.error('Spotify pause failed, using local fallback', error);
+          }
+        }
+        setMusicState({
+          ...currentMusic,
+          provider: musicProvider,
+          playbackMode: fallbackMode,
+          isPlaying: false,
+          updatedAt: new Date(),
+        });
+        responseMessage = spotifyEnabled ? 'Pausa activada en Spotify.' : 'Pausa activada.';
+      }
+    } else if (intent.name === 'next_track') {
+      if (spotifyEnabled) {
+        try {
+          await nextSpotifyTrack();
+          const playback = await getSpotifyPlaybackState();
+          const nextTitle = playback?.item?.name || 'la siguiente pista';
+          const nextArtist = playback?.item?.artists?.map(artist => artist.name).join(', ') || 'Spotify';
+          setMusicState({
+            provider: musicProvider,
+            playbackMode: 'spotify',
+            isPlaying: Boolean(playback?.is_playing ?? true),
+            volume: playback?.device?.volume_percent ?? currentMusic.volume,
+            currentTrack: createDefaultMusicTrack(nextTitle, nextArtist, 'spotify'),
+            queue: currentMusic.queue,
+            deviceName: playback?.device?.name || currentMusic.deviceName || null,
+            updatedAt: new Date(),
+          });
+          responseMessage = `Siguiente pista en Spotify: ${nextTitle}.`;
+          completedResult = { ok: true, track: nextTitle, artist: nextArtist };
+        } catch (error) {
+          console.error('Spotify next failed, using local fallback', error);
+        }
+      }
+
+      if (!spotifyEnabled || !responseMessage) {
+        const queue = currentMusic.queue.length > 1 ? currentMusic.queue : buildLocalQueue(currentMusic.currentTrack || createTrackFromIntent(intent, transcript));
+        const [nextTrack, ...restQueue] = queue;
+        if (!nextTrack) {
+          responseMessage = 'No encontre una siguiente pista para reproducir.';
+          completedResult = { ok: false, reason: 'empty-queue' };
+        } else {
+          setMusicState({
+            provider: musicProvider,
+            playbackMode: fallbackMode,
+            isPlaying: true,
+            volume: currentMusic.volume,
+            currentTrack: nextTrack,
+            queue: restQueue.length > 0 ? restQueue : buildLocalQueue(nextTrack).slice(1),
+            deviceName: currentMusic.deviceName || null,
+            updatedAt: new Date(),
+          });
+          responseMessage = musicProvider === 'spotify'
+            ? `Siguiente pista local en cola: ${nextTrack.title}. No tengo Spotify conectado, asi que uso el reproductor local.`
+            : `Siguiente pista: ${nextTrack.title}.`;
+          completedResult = { ok: true, track: nextTrack.title };
+        }
+      }
+    } else {
+      if (spotifyEnabled) {
+        try {
+          const results = await searchSpotifyTracks(resolvedEntities.query);
+          const firstTrack = results[0];
+          if (firstTrack?.uri) {
+            await playSpotifyUri(firstTrack.uri);
+            const artistName = firstTrack.artists.map(artist => artist.name).join(', ');
+            const playback = await getSpotifyPlaybackState();
+            setMusicState({
+              provider: musicProvider,
+              playbackMode: 'spotify',
+              isPlaying: true,
+              volume: playback?.device?.volume_percent ?? currentMusic.volume,
+              currentTrack: createDefaultMusicTrack(firstTrack.name, artistName, 'spotify'),
+              queue: currentMusic.queue,
+              deviceName: playback?.device?.name || null,
+              updatedAt: new Date(),
+            });
+            responseMessage = `Reproduciendo ${firstTrack.name} de ${artistName} en Spotify.`;
+            completedResult = { ok: true, track: firstTrack.name, artist: artistName };
+          }
+        } catch (error) {
+          console.error('Spotify play failed, using local fallback', error);
+        }
+      }
+
+      if (!completedResult.ok || !spotifyEnabled || !responseMessage) {
+        const requestedTrack = createTrackFromIntent(intent, transcript);
+        rememberedTrack = requestedTrack;
+        const queue = buildLocalQueue(requestedTrack);
+        setMusicState({
+          provider: musicProvider,
+          playbackMode: fallbackMode,
+          isPlaying: true,
+          volume: currentMusic.volume,
+          currentTrack: requestedTrack,
+          queue: queue.slice(1),
+          deviceName: currentMusic.deviceName || null,
+          updatedAt: new Date(),
+        });
+
+        responseMessage = musicProvider === 'spotify'
+          ? `Spotify no esta conectado, pero reproduzco localmente ${requestedTrack.title} de ${requestedTrack.artist}.`
+          : `Reproduciendo ${requestedTrack.title} de ${requestedTrack.artist}.`;
+        completedResult = { ok: true, track: requestedTrack.title, artist: requestedTrack.artist };
+      }
+
+      createMemoryFact({
+        kind: 'preference',
+        content: rememberedTrack
+          ? `${rememberedTrack.artist} - ${rememberedTrack.title}`
+          : `${String(completedResult.artist || 'Spotify')} - ${String(completedResult.track || transcript)}`,
+        confidence: 0.72,
+        tags: ['voice', 'music', intent.name],
+      });
+    }
+
+    setUserData(prev => ({
+      ...prev,
+      agentActions: (prev.agentActions || []).map(a =>
+        a.id === action.id
+          ? { ...a, status: completedResult.ok ? 'completed' : 'failed', completedAt: new Date(), result: completedResult, error: completedResult.ok ? undefined : { code: 'MUSIC_ACTION_FAILED', message: String(completedResult.reason || 'Music action failed'), retryable: false } }
+          : a
+      ),
+    }));
+
+    dispatchAgentEvent({
+      type: completedResult.ok ? 'agent.action.completed' : 'agent.action.failed',
+      source: 'system',
+      sessionId,
+      traceId,
+      payload: {
+        actionId: action.id,
+        tool: `music.${intent.name}`,
+        result: completedResult,
+      },
+    });
+
+    return {
+      success: Boolean(completedResult.ok),
+      message: responseMessage,
+      result: completedResult,
+    };
+  };
+
+  const runNewsTool = async (intent: AgentIntent): Promise<ToolExecutionResult> => {
+    const action = recordAgentAction({
+      tool: `news.${intent.name}`,
+      status: 'started',
+      args: { mode: intent.entities.mode || 'quick', topic: intent.entities.topic },
+    });
+
+    const currentNews = getNewsState();
+    if (currentNews.articles.length === 0 || !currentNews.lastFetchedAt) {
+      await fetchNews();
+    }
+
+    const mode = (intent.entities.mode as 'quick' | 'full' || 'quick');
+    const topic = intent.entities.topic as string | undefined;
+    const briefing = generateNewsBriefing(mode, topic);
+
+    setUserData(prev => ({
+      ...prev,
+      agentActions: (prev.agentActions || []).map(a =>
+        a.id === action.id
+          ? { ...a, status: 'completed', completedAt: new Date(), result: { mode, topic, length: briefing.length } }
+          : a
+      ),
+    }));
+
+    return {
+      success: true,
+      message: briefing,
+      result: { mode, topic, length: briefing.length },
+    };
+  };
+
+  const buildConnectorDefinitions = (): ConnectorDefinition[] => {
+    return createDefaultConnectorDefinitions({
+      runCalendarTool: (_args, context) => runCalendarTool(context.intent, context.sessionId, context.traceId),
+      runMusicTool: (_args, context) => runMusicTool(context.intent, context.transcript, context.sessionId, context.traceId),
+      runNewsTool: (_args, context) => runNewsTool(context.intent),
+    });
+  };
+
+  const executeConnectorIntent = async (
+    intent: AgentIntent,
+    transcript: string,
+    sessionId: string,
+    traceId: string
+  ): Promise<ToolExecutionResult | null> => {
+    const connector = findConnectorForIntent(connectorRegistryRef.current, intent.name);
+    if (!connector) {
+      return null;
+    }
+
+    const tool = findToolByIntent(connector, intent.name);
+    if (!tool) {
+      return {
+        success: false,
+        message: `El conector ${connector.displayName} no publico la tool ${intent.name}.`,
+      };
+    }
+
+    const permissionFailure = ensureToolPermissions(tool.permissions);
+    if (permissionFailure) {
+      return permissionFailure;
+    }
+
+    const result = await tool.execute(intent.entities, {
+      intent,
+      transcript,
+      sessionId,
+      traceId,
+      userData,
+      selectedCategoryId,
+    });
+
+    setConnectorHealth(collectConnectorHealth(connectorRegistryRef.current, userData));
+    return result;
+  };
+
+  useEffect(() => {
+    connectorRegistryRef.current = registerConnectorMap(buildConnectorDefinitions());
+    setConnectorHealth(collectConnectorHealth(connectorRegistryRef.current, userData));
+  }, [
+    userData.calendarConnection,
+    userData.settings.calendarProvider,
+    userData.settings.calendarConnected,
+    userData.settings.localFirst,
+    userData.settings.musicProvider,
+    userData.settings.newsProvider,
+    userData.musicState?.playbackMode,
+    userData.newsState?.lastFetchedAt,
+  ]);
+
+  useEffect(() => {
+    const googleSession = loadGoogleCalendarSession();
+    const spotifySession = loadSpotifySession();
+
+    setUserData(prev => ({
+      ...prev,
+      calendarConnection: googleSession
+        ? {
+          provider: 'google',
+          connected: true,
+          email: googleSession.email || null,
+          expiresAt: new Date(googleSession.expiresAt),
+          lastSyncedAt: prev.calendarConnection?.lastSyncedAt || null,
+        }
+        : prev.calendarConnection || createDefaultCalendarConnection(prev.settings.calendarProvider || 'local'),
+      speechState: prev.speechState || createDefaultSpeechState(prev.settings.sttProvider || 'browser'),
+      musicState: prev.musicState
+        ? {
+          ...prev.musicState,
+          playbackMode: prev.settings.musicProvider === 'spotify' && spotifySession ? prev.musicState.playbackMode === 'fallback-local' ? 'spotify' : prev.musicState.playbackMode : prev.musicState.playbackMode,
+        }
+        : createDefaultMusicState(prev.settings.musicProvider || 'local'),
+    }));
+  }, []);
 
   const findConflictingEvents = (date: string, startTime: number, endTime: number) => {
     return (userData.timeBlocks || []).filter(block => {
@@ -766,6 +1326,39 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     let success = true;
     let resultMessage = '';
+    let externalEventId = pending.eventId;
+    const useGoogleCalendar = userData.settings.calendarProvider === 'google' && userData.calendarConnection?.connected;
+
+    const toIsoDateTime = (date: string, minutesValue: number) => {
+      const hours = Math.floor(minutesValue / 60).toString().padStart(2, '0');
+      const minutes = (minutesValue % 60).toString().padStart(2, '0');
+      return `${date}T${hours}:${minutes}:00`;
+    };
+
+    if (useGoogleCalendar) {
+      try {
+        if (pending.operation === 'create') {
+          const created = await createGoogleCalendarEvent(
+            pending.title,
+            toIsoDateTime(finalDate, finalStartTime),
+            toIsoDateTime(finalDate, finalEndTime)
+          );
+          externalEventId = created.id || externalEventId;
+        } else if (pending.operation === 'move' && pending.eventId) {
+          await updateGoogleCalendarEvent(
+            pending.eventId,
+            pending.title,
+            toIsoDateTime(finalDate, finalStartTime),
+            toIsoDateTime(finalDate, finalEndTime)
+          );
+        } else if (pending.operation === 'cancel' && pending.eventId) {
+          await deleteGoogleCalendarEvent(pending.eventId);
+        }
+      } catch (error) {
+        console.error('Google Calendar sync failed', error);
+        resultMessage = `La accion local se aplico, pero Google Calendar no pudo sincronizarse. ${error instanceof Error ? error.message : ''}`.trim();
+      }
+    }
 
     setUserData(prev => {
       const previousSnapshot = [...(prev.timeBlocks || [])];
@@ -774,7 +1367,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (pending.operation === 'create') {
         const categoryId = pending.categoryId || selectedCategoryId || prev.categories[0]?.id || 'work';
         nextTimeBlocks.push({
-          id: `tb_${generateId()}`,
+          id: externalEventId || `tb_${generateId()}`,
           categoryId,
           dayOfWeek: new Date(`${finalDate}T00:00:00`).getDay(),
           startTime: finalStartTime,
@@ -784,9 +1377,9 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           date: finalDate,
         });
 
-        resultMessage = pending.conflicts.length > 0 && chosenAlternative
+        resultMessage = resultMessage || (pending.conflicts.length > 0 && chosenAlternative
           ? `Evento creado en alternativa: ${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}.`
-          : `Evento creado: ${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}.`;
+          : `Evento creado: ${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}.`);
 
         setLastCalendarRollback({
           summary: `${pending.title} el ${finalDate} a las ${minutesToClock(finalStartTime)}`,
@@ -808,9 +1401,9 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
             dayOfWeek: new Date(`${finalDate}T00:00:00`).getDay(),
           };
 
-          resultMessage = pending.conflicts.length > 0 && chosenAlternative
+          resultMessage = resultMessage || (pending.conflicts.length > 0 && chosenAlternative
             ? `Evento movido a la alternativa ${finalDate} a las ${minutesToClock(finalStartTime)}.`
-            : `Evento movido a las ${minutesToClock(finalStartTime)} del ${finalDate}.`;
+            : `Evento movido a las ${minutesToClock(finalStartTime)} del ${finalDate}.`);
 
           setLastCalendarRollback({
             summary: `${pending.title} movido al ${finalDate} a las ${minutesToClock(finalStartTime)}`,
@@ -826,7 +1419,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
           resultMessage = 'No encontre el evento que querias cancelar.';
         } else {
           nextTimeBlocks.splice(0, nextTimeBlocks.length, ...nextBlocks);
-          resultMessage = `Evento cancelado: ${pending.title}.`;
+          resultMessage = resultMessage || `Evento cancelado: ${pending.title}.`;
 
           setLastCalendarRollback({
             summary: `${pending.title} cancelado`,
@@ -937,10 +1530,11 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAgentRuntimeState('idle');
   };
 
-  const processVoiceCommand = async (transcript: string, language = 'es', confidence = 0.9) => {
+  const processVoiceCommand: TodoContextType['processVoiceCommand'] = async (transcript: string, language = 'es', confidence = 0.9) => {
     const sessionId = activeSessionRef.current || startAgentSession();
     const traceId = `trc_${generateId()}`;
     const normalizedTranscript = transcript.toLowerCase().trim();
+    updateSpeechState({ transcript, provider: userData.settings.sttProvider || 'browser', error: null });
 
     setAgentRuntimeState('listening');
     dispatchAgentEvent({
@@ -954,7 +1548,8 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAgentRuntimeState('thinking');
 
     if (pendingCalendarAction && /(confirmar|confirma|aceptar|adelante|si|sí|ok)/i.test(normalizedTranscript)) {
-      return confirmPendingCalendarAction();
+      const confirmation = await confirmPendingCalendarAction();
+      return { intent: pendingCalendarAction.intent, ...confirmation };
     }
 
     if (pendingCalendarAction && /(cancelar|cancela|descartar|anular|no)/i.test(normalizedTranscript)) {
@@ -967,7 +1562,24 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
         payload: { text: 'Operacion de calendario cancelada.' },
       });
       setAgentRuntimeState('idle');
-      return { intent: 'unknown', success: true, message: 'Operacion de calendario cancelada' };
+      return { intent: 'unknown' as AgentIntentName, success: true, message: 'Operacion de calendario cancelada' };
+    }
+
+    const relevantFacts = findRelevantMemoryFacts(userData.memoryFacts || [], transcript);
+    if (/(que recuerdas|que sabes|recuerdas algo|mi contexto|mi memoria)/i.test(normalizedTranscript)) {
+      const memoryResponse = relevantFacts.length > 0
+        ? `Recuerdo esto: ${buildMemoryRecap(relevantFacts)}`
+        : 'No encontre memoria relevante para esa consulta.';
+
+      dispatchAgentEvent({
+        type: 'agent.response.ready',
+        source: 'system',
+        sessionId,
+        traceId,
+        payload: { text: memoryResponse },
+      });
+      setAgentRuntimeState('idle');
+      return { intent: 'unknown', success: relevantFacts.length > 0, message: memoryResponse };
     }
 
     const intent = parseIntent(transcript);
@@ -976,7 +1588,7 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       source: 'system',
       sessionId,
       traceId,
-      payload: intent,
+      payload: { ...intent },
     });
 
     if (intent.name === 'create_note') {
@@ -989,8 +1601,9 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       const currentGlobal = userData.notes?.global || '';
       const content = String(intent.entities.content || transcript).trim();
+      const memoryPrefix = relevantFacts.length > 0 ? `\nContexto relacionado: ${buildMemoryRecap(relevantFacts)}` : '';
       const nextLine = `- ${content}`;
-      updateUserNotes('global', currentGlobal ? `${currentGlobal}\n${nextLine}` : nextLine);
+      updateUserNotes('global', currentGlobal ? `${currentGlobal}\n${nextLine}${memoryPrefix}` : `${nextLine}${memoryPrefix}`);
 
       setUserData(prev => ({
         ...prev,
@@ -1061,337 +1674,24 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { intent: intent.name, success: true, message: 'Recordatorio creado correctamente' };
     }
 
-    if (intent.name === 'create_event') {
-      const date = String(intent.entities.date || new Date().toISOString().split('T')[0]);
-      const startTime = Number(intent.entities.startTime || 9 * 60);
-      const duration = Number(intent.entities.duration || 60);
-      const title = String(intent.entities.title || 'Nuevo evento').trim();
-      const result = queueCalendarAction({
-        operation: 'create',
-        intent: intent.name,
-        title,
-        date,
-        startTime,
-        duration,
-        categoryId: selectedCategoryId || userData.categories[0]?.id || 'work',
-        sessionId,
-        traceId,
-      });
-
+    setAgentRuntimeState('executing');
+    const connectorResult = await executeConnectorIntent(intent, transcript, sessionId, traceId);
+    if (connectorResult) {
       setAgentRuntimeState('speaking');
       dispatchAgentEvent({
         type: 'agent.response.ready',
         source: 'system',
         sessionId,
         traceId,
-        payload: { text: result.message },
-      });
-      setAgentRuntimeState('idle');
-      return {
-        intent: intent.name,
-        success: result.success,
-        message: result.message,
-      };
-    }
-
-    if (intent.name === 'move_event') {
-      const title = String(intent.entities.title || '').trim();
-      const eventBlock = findCalendarEventByTitle(title);
-      if (!eventBlock) {
-        setAgentRuntimeState('speaking');
-        dispatchAgentEvent({
-          type: 'agent.response.ready',
-          source: 'system',
-          sessionId,
-          traceId,
-          payload: { text: 'No encontre ese evento para moverlo.' },
-        });
-        setAgentRuntimeState('idle');
-        return { intent: intent.name, success: false, message: 'Evento no encontrado' };
-      }
-
-      const date = String(intent.entities.date || eventBlock.date || new Date().toISOString().split('T')[0]);
-      const startTime = Number(intent.entities.startTime || eventBlock.startTime);
-      const duration = Math.max(15, eventBlock.endTime - eventBlock.startTime);
-      const result = queueCalendarAction({
-        operation: 'move',
-        intent: intent.name,
-        title: summarizeCalendarEvent(eventBlock, title),
-        date,
-        startTime,
-        duration,
-        categoryId: eventBlock.categoryId,
-        eventId: eventBlock.id,
-        sessionId,
-        traceId,
-      });
-
-      setAgentRuntimeState('speaking');
-      dispatchAgentEvent({
-        type: 'agent.response.ready',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: { text: result.message },
-      });
-      setAgentRuntimeState('idle');
-      return {
-        intent: intent.name,
-        success: result.success,
-        message: result.message,
-      };
-    }
-
-    if (intent.name === 'list_today') {
-      setAgentRuntimeState('executing');
-      const action = recordAgentAction({
-        tool: 'calendar.list_today',
-        status: 'started',
-      });
-
-      const today = new Date().toISOString().split('T')[0];
-      const events = (userData.timeBlocks || [])
-        .filter(block => block.date === today)
-        .sort((a, b) => a.startTime - b.startTime);
-
-      const summary = events.length
-        ? events.map(block => `${minutesToClock(block.startTime)} ${block.label || 'Evento'}`).join(', ')
-        : 'No tienes eventos para hoy.';
-
-      setUserData(prev => ({
-        ...prev,
-        agentActions: (prev.agentActions || []).map(a =>
-          a.id === action.id
-            ? { ...a, status: 'completed', completedAt: new Date(), result: { count: events.length } }
-            : a
-        ),
-      }));
-
-      setAgentRuntimeState('speaking');
-      dispatchAgentEvent({
-        type: 'agent.response.ready',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: { text: summary },
-      });
-      setAgentRuntimeState('idle');
-      return { intent: intent.name, success: true, message: summary };
-    }
-
-    if (intent.name === 'cancel_event') {
-      const title = String(intent.entities.title || '').trim();
-      const eventBlock = findCalendarEventByTitle(title);
-      if (!eventBlock) {
-        setAgentRuntimeState('speaking');
-        dispatchAgentEvent({
-          type: 'agent.response.ready',
-          source: 'system',
-          sessionId,
-          traceId,
-          payload: { text: 'No encontre ese evento para cancelarlo.' },
-        });
-        setAgentRuntimeState('idle');
-        return { intent: intent.name, success: false, message: 'Evento no encontrado' };
-      }
-
-      const result = queueCalendarAction({
-        operation: 'cancel',
-        intent: intent.name,
-        title: summarizeCalendarEvent(eventBlock, title),
-        date: eventBlock.date || new Date().toISOString().split('T')[0],
-        startTime: eventBlock.startTime,
-        duration: Math.max(15, eventBlock.endTime - eventBlock.startTime),
-        categoryId: eventBlock.categoryId,
-        eventId: eventBlock.id,
-        sessionId,
-        traceId,
-      });
-
-      setAgentRuntimeState('speaking');
-      dispatchAgentEvent({
-        type: 'agent.response.ready',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: { text: result.message },
-      });
-      setAgentRuntimeState('idle');
-      return {
-        intent: intent.name,
-        success: result.success,
-        message: result.message,
-      };
-    }
-
-    if (['play_song', 'play_artist', 'pause', 'next_track', 'set_volume'].includes(intent.name)) {
-      setAgentRuntimeState('executing');
-      const action = recordAgentAction({
-        tool: `music.${intent.name}`,
-        status: 'started',
-        args: intent.entities,
-      });
-
-      const musicProvider = userData.settings.musicProvider || 'local';
-      const currentMusic = getMusicState();
-      const resolvedEntities = resolveMusicEntities(transcript, intent);
-      const fallbackMode = musicProvider === 'spotify' ? 'fallback-local' : 'local';
-
-      let responseMessage = '';
-      let completedResult: Record<string, unknown> = { ok: true };
-
-      if (intent.name === 'set_volume') {
-        const volume = Math.max(0, Math.min(100, Math.round(resolvedEntities.volume)));
-        setMusicState({
-          ...currentMusic,
-          provider: musicProvider,
-          playbackMode: fallbackMode,
-          volume,
-          updatedAt: new Date(),
-        });
-        responseMessage = musicProvider === 'spotify'
-          ? `Volumen ajustado a ${volume}%. No tengo Spotify conectado, pero mantengo el control local.`
-          : `Volumen ajustado a ${volume}%.`;
-        completedResult = { ok: true, volume };
-      } else if (intent.name === 'pause') {
-        if (!currentMusic.currentTrack && !currentMusic.isPlaying) {
-          responseMessage = 'No hay reproduccion activa para pausar.';
-          completedResult = { ok: false, reason: 'nothing-playing' };
-        } else {
-          setMusicState({
-            ...currentMusic,
-            provider: musicProvider,
-            playbackMode: fallbackMode,
-            isPlaying: false,
-            updatedAt: new Date(),
-          });
-          responseMessage = 'Pausa activada.';
-        }
-      } else if (intent.name === 'next_track') {
-        const queue = currentMusic.queue.length > 1 ? currentMusic.queue : buildLocalQueue(currentMusic.currentTrack || createTrackFromIntent(intent, transcript));
-        const [nextTrack, ...restQueue] = queue;
-        if (!nextTrack) {
-          responseMessage = 'No encontre una siguiente pista para reproducir.';
-          completedResult = { ok: false, reason: 'empty-queue' };
-        } else {
-          setMusicState({
-            provider: musicProvider,
-            playbackMode: fallbackMode,
-            isPlaying: true,
-            volume: currentMusic.volume,
-            currentTrack: nextTrack,
-            queue: restQueue.length > 0 ? restQueue : buildLocalQueue(nextTrack).slice(1),
-            updatedAt: new Date(),
-          });
-          responseMessage = musicProvider === 'spotify'
-            ? `Siguiente pista local en cola: ${nextTrack.title}.
-               No tengo Spotify conectado, asi que uso el reproductor local.`
-            : `Siguiente pista: ${nextTrack.title}.`;
-          completedResult = { ok: true, track: nextTrack.title };
-        }
-      } else {
-        const requestedTrack = createTrackFromIntent(intent, transcript);
-        const queue = buildLocalQueue(requestedTrack);
-        setMusicState({
-          provider: musicProvider,
-          playbackMode: fallbackMode,
-          isPlaying: true,
-          volume: currentMusic.volume,
-          currentTrack: requestedTrack,
-          queue: queue.slice(1),
-          updatedAt: new Date(),
-        });
-
-        responseMessage = musicProvider === 'spotify'
-          ? `Spotify no esta conectado, pero reproduzco localmente ${requestedTrack.title} de ${requestedTrack.artist}.`
-          : `Reproduciendo ${requestedTrack.title} de ${requestedTrack.artist}.`;
-        completedResult = { ok: true, track: requestedTrack.title, artist: requestedTrack.artist };
-
-        createMemoryFact({
-          kind: 'preference',
-          content: `${requestedTrack.artist} - ${requestedTrack.title}`,
-          confidence: 0.72,
-          tags: ['voice', 'music', intent.name],
-        });
-      }
-
-      setUserData(prev => ({
-        ...prev,
-        agentActions: (prev.agentActions || []).map(a =>
-          a.id === action.id
-            ? { ...a, status: completedResult.ok ? 'completed' : 'failed', completedAt: new Date(), result: completedResult, error: completedResult.ok ? undefined : { code: 'MUSIC_EMPTY_QUEUE', message: String(completedResult.reason || 'Music action failed'), retryable: false } }
-            : a
-        ),
-      }));
-
-      dispatchAgentEvent({
-        type: 'agent.action.completed',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: {
-          actionId: action.id,
-          tool: `music.${intent.name}`,
-          result: completedResult,
-        },
-      });
-
-      setAgentRuntimeState('speaking');
-      dispatchAgentEvent({
-        type: 'agent.response.ready',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: { text: responseMessage },
+        payload: { text: connectorResult.message, result: connectorResult.result || {} },
       });
       setAgentRuntimeState('idle');
 
       return {
         intent: intent.name,
-        success: Boolean(completedResult.ok),
-        message: responseMessage,
+        success: connectorResult.success,
+        message: connectorResult.message,
       };
-    }
-
-    if (['daily_briefing', 'news_about_topic'].includes(intent.name)) {
-      setAgentRuntimeState('executing');
-
-      const action = recordAgentAction({
-        tool: `news.${intent.name}`,
-        status: 'started',
-        args: { mode: intent.entities.mode || 'quick', topic: intent.entities.topic },
-      });
-
-      // Si no hay noticias, las obtenemos primero
-      const currentNews = getNewsState();
-      if (currentNews.articles.length === 0 || !currentNews.lastFetchedAt) {
-        await fetchNews();
-      }
-
-      const mode = (intent.entities.mode as 'quick' | 'full' || 'quick');
-      const topic = intent.entities.topic as string | undefined;
-      const briefing = generateNewsBriefing(mode, topic);
-
-      setUserData(prev => ({
-        ...prev,
-        agentActions: (prev.agentActions || []).map(a =>
-          a.id === action.id
-            ? { ...a, status: 'completed', completedAt: new Date(), result: { mode, topic, length: briefing.length } }
-            : a
-        ),
-      }));
-
-      setAgentRuntimeState('speaking');
-      dispatchAgentEvent({
-        type: 'agent.response.ready',
-        source: 'system',
-        sessionId,
-        traceId,
-        payload: { text: briefing },
-      });
-      setAgentRuntimeState('idle');
-
-      return { intent: intent.name, success: true, message: 'Noticias resumidas correctamente' };
     }
 
     dispatchAgentEvent({
@@ -2772,6 +3072,11 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     pomodoroTimer,
     pendingCalendarAction,
     lastCalendarAction: lastCalendarRollback ? { summary: lastCalendarRollback.summary, ts: lastCalendarRollback.ts } : null,
+    musicState: userData.musicState || getMusicState(),
+    newsState: userData.newsState || getNewsState(),
+    speechState: userData.speechState || createDefaultSpeechState(userData.settings.sttProvider || 'browser'),
+    calendarConnection: userData.calendarConnection || createDefaultCalendarConnection(userData.settings.calendarProvider || 'local'),
+    connectorHealth: userData.connectorHealth || [],
 
     addCategory,
     updateCategory,
@@ -2847,6 +3152,16 @@ export const TodoProvider: React.FC<{ children: React.ReactNode }> = ({ children
     confirmPendingCalendarAction,
     cancelPendingCalendarAction,
     undoLastCalendarAction,
+    refreshConnectorHealth,
+    connectGoogleCalendar,
+    connectSpotify,
+    updateSpeechState,
+    deleteMemoryFact,
+
+    fetchNews,
+    setNewsBriefingMode,
+    addFavoriteTopic,
+    removeFavoriteTopic,
 
     startAgentSession,
     endAgentSession,

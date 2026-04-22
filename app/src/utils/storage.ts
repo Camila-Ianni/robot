@@ -1,4 +1,4 @@
-import type { UserData, Category, Task, PomodoroSession, CompletedTask, AgentState, AgentEvent, AgentAction, MemoryFact, MusicState, MusicTrack } from '@/types/todo';
+import type { UserData, Category, Task, PomodoroSession, CompletedTask, AgentState, AgentEvent, AgentAction, MemoryFact, MusicState, MusicTrack, CalendarConnectionState, SpeechCaptureState } from '@/types/todo';
 import { DEFAULT_CATEGORIES, DEFAULT_SETTINGS } from '@/types/todo';
 import { computeTimeLeftSeconds, sanitizePausedSeconds } from '@/utils/pomodoroTime';
 
@@ -8,7 +8,7 @@ const AGENT_STATE_KEY = 'tabbie_agent_state';
 const AGENT_EVENTS_KEY = 'tabbie_agent_events';
 const AGENT_ACTIONS_KEY = 'tabbie_agent_actions';
 const MEMORY_FACTS_KEY = 'tabbie_memory_facts';
-const CURRENT_SCHEMA_VERSION = 3;
+const CURRENT_SCHEMA_VERSION = 5;
 
 // Helper function to revive Date objects from JSON
 const reviveDate = (_key: string, value: unknown) => {
@@ -61,6 +61,24 @@ const createDefaultMusicState = (provider: 'local' | 'spotify' = 'local'): Music
     createDefaultMusicTrack('Warm Signals', 'Tabbie Local'),
     createDefaultMusicTrack('Desk Sunset', 'Tabbie Local'),
   ],
+  deviceName: null,
+  updatedAt: new Date(),
+});
+
+const createDefaultCalendarConnection = (provider: 'local' | 'google' = 'local'): CalendarConnectionState => ({
+  provider,
+  connected: false,
+  email: null,
+  expiresAt: null,
+  lastSyncedAt: null,
+});
+
+const createDefaultSpeechState = (provider: 'local' | 'browser' | 'cloud' = 'browser'): SpeechCaptureState => ({
+  provider,
+  isSupported: typeof window !== 'undefined',
+  isListening: false,
+  transcript: '',
+  error: null,
   updatedAt: new Date(),
 });
 
@@ -78,7 +96,10 @@ const migrateUserData = (input: UserData): UserData => {
     agentEvents: input.agentEvents || [],
     agentActions: input.agentActions || [],
     memoryFacts: input.memoryFacts || [],
+    connectorHealth: input.connectorHealth || [],
+    calendarConnection: input.calendarConnection || createDefaultCalendarConnection(input.settings?.calendarProvider || 'local'),
     musicState: input.musicState || createDefaultMusicState(input.settings?.musicProvider || 'local'),
+    speechState: input.speechState || createDefaultSpeechState(input.settings?.sttProvider || 'browser'),
     settings: {
       ...DEFAULT_SETTINGS,
       ...input.settings,
@@ -324,7 +345,10 @@ export const loadUserData = (): UserData => {
         agentEvents: parsed.agentEvents || loadAgentEvents(),
         agentActions: parsed.agentActions || loadAgentActions(),
         memoryFacts: parsed.memoryFacts || loadMemoryFacts(),
+        connectorHealth: parsed.connectorHealth || [],
+        calendarConnection: parsed.calendarConnection || createDefaultCalendarConnection(parsed.settings?.calendarProvider || 'local'),
         musicState: parsed.musicState || createDefaultMusicState(parsed.settings?.musicProvider || 'local'),
+        speechState: parsed.speechState || createDefaultSpeechState(parsed.settings?.sttProvider || 'browser'),
         notes: parsed.notes || { global: '', categories: {} },
         settings: { ...DEFAULT_SETTINGS, ...parsed.settings },
         timeBlocks: parsed.timeBlocks || [],
@@ -347,7 +371,10 @@ export const loadUserData = (): UserData => {
     agentEvents: [],
     agentActions: [],
     memoryFacts: [],
+    connectorHealth: [],
+    calendarConnection: createDefaultCalendarConnection(DEFAULT_SETTINGS.calendarProvider),
     musicState: createDefaultMusicState(DEFAULT_SETTINGS.musicProvider),
+    speechState: createDefaultSpeechState(DEFAULT_SETTINGS.sttProvider),
     notes: { global: '', categories: {} },
     settings: DEFAULT_SETTINGS,
     timeBlocks: [],

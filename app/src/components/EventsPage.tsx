@@ -1,6 +1,6 @@
 import React from 'react';
 import { useTodo } from '@/contexts/TodoContext';
-import { updateSettings } from '@/utils/storage';
+import { startBrowserSpeechRecognition, isBrowserSpeechSupported } from '@/lib/browserSpeech';
 
 interface EventsPageProps {
   theme?: 'clean' | 'retro';
@@ -23,10 +23,15 @@ const EventsPage: React.FC<EventsPageProps> = ({ theme = 'clean' }) => {
     confirmPendingCalendarAction,
     cancelPendingCalendarAction,
     undoLastCalendarAction,
+    speechState,
+    updateSpeechState,
+    connectGoogleCalendar,
+    calendarConnection,
   } = useTodo();
   const [command, setCommand] = React.useState('agenda reunion de equipo manana a las 10');
   const [feedback, setFeedback] = React.useState('');
   const [loading, setLoading] = React.useState(false);
+  const recognitionRef = React.useRef<ReturnType<typeof startBrowserSpeechRecognition> | null>(null);
 
   const today = new Date().toISOString().split('T')[0];
   const todayEvents = (userData.timeBlocks || [])
@@ -64,9 +69,57 @@ const EventsPage: React.FC<EventsPageProps> = ({ theme = 'clean' }) => {
   };
 
   const connectCalendar = () => {
-    updateSettings({ calendarConnected: true, calendarProvider: 'local' });
-    window.location.reload();
+    setLoading(true);
+    connectGoogleCalendar().then(result => {
+      setFeedback(result.message);
+      setLoading(false);
+    });
   };
+
+  const startVoiceCapture = () => {
+    if (!isBrowserSpeechSupported()) {
+      setFeedback('SpeechRecognition no esta disponible en este navegador.');
+      updateSpeechState({ isSupported: false, error: 'SpeechRecognition no disponible' });
+      return;
+    }
+
+    recognitionRef.current = startBrowserSpeechRecognition({
+      language: 'es-ES',
+      onResult: (transcript, recognitionConfidence) => {
+        setCommand(transcript);
+        updateSpeechState({
+          provider: 'browser',
+          isSupported: true,
+          isListening: true,
+          transcript,
+          error: null,
+        });
+
+        if (recognitionConfidence > 0.45) {
+          setLoading(true);
+          processVoiceCommand(transcript, 'es', recognitionConfidence).then(result => {
+            setFeedback(result.message);
+            setLoading(false);
+          });
+        }
+      },
+      onError: error => {
+        updateSpeechState({ isListening: false, error });
+        setFeedback(`Error de voz: ${error}`);
+      },
+      onEnd: () => {
+        updateSpeechState({ isListening: false });
+      },
+    });
+
+    updateSpeechState({ provider: 'browser', isSupported: true, isListening: true, transcript: '', error: null });
+  };
+
+  React.useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+    };
+  }, []);
 
   return (
     <div className="p-6 space-y-6">
@@ -95,9 +148,18 @@ const EventsPage: React.FC<EventsPageProps> = ({ theme = 'clean' }) => {
           >
             {loading ? 'Procesando...' : 'Ejecutar comando'}
           </button>
+          <button
+            type="button"
+            onClick={startVoiceCapture}
+            disabled={loading}
+            className="h-10 px-4 rounded-md border bg-background disabled:opacity-60"
+          >
+            {speechState?.isListening ? 'Escuchando...' : 'Hablar'}
+          </button>
         </div>
 
         {feedback && <p className="text-sm mt-3 text-muted-foreground">{feedback}</p>}
+        {speechState?.transcript && <p className="text-xs mt-2 text-muted-foreground">Transcripcion: {speechState.transcript}</p>}
 
         {pendingCalendarAction && (
           <div className="mt-4 rounded-md border border-amber-400/60 bg-amber-50/70 dark:bg-amber-400/10 p-4 space-y-3">
@@ -177,15 +239,15 @@ const EventsPage: React.FC<EventsPageProps> = ({ theme = 'clean' }) => {
           </div>
         )}
 
-        {!userData.settings.calendarConnected && (
+        {userData.settings.calendarProvider === 'google' && !calendarConnection?.connected && (
           <div className="mt-4 rounded-md border p-3 bg-muted/40 flex items-center justify-between gap-2">
-            <span className="text-sm text-muted-foreground">Conector calendario sin marcar como conectado.</span>
+            <span className="text-sm text-muted-foreground">Google Calendar seleccionado, pero sin OAuth activo.</span>
             <button
               type="button"
               onClick={connectCalendar}
               className="h-9 px-3 rounded-md border bg-background"
             >
-              Marcar conectado
+              Conectar Google
             </button>
           </div>
         )}

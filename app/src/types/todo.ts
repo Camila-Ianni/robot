@@ -158,6 +158,7 @@ export interface MusicState {
   volume: number;
   currentTrack: MusicTrack | null;
   queue: MusicTrack[];
+  deviceName?: string | null;
   updatedAt: Date;
 }
 
@@ -178,7 +179,32 @@ export interface NewsState {
   articles: NewsArticle[];
   favoriteTopics: string[];
   briefingMode: 'quick' | 'full'; // quick=1min, full=5min
+  lastSources?: string[];
   updatedAt: Date;
+}
+
+export interface CalendarConnectionState {
+  provider: 'local' | 'google';
+  connected: boolean;
+  email?: string | null;
+  expiresAt?: Date | null;
+  lastSyncedAt?: Date | null;
+}
+
+export interface SpeechCaptureState {
+  provider: 'local' | 'browser' | 'cloud';
+  isSupported: boolean;
+  isListening: boolean;
+  transcript: string;
+  error?: string | null;
+  updatedAt: Date;
+}
+
+export interface ConnectorToolArgsDefinition {
+  name: string;
+  type: 'string' | 'number' | 'boolean' | 'object';
+  required?: boolean;
+  description?: string;
 }
 
 export interface AgentEvent {
@@ -204,6 +230,32 @@ export interface AgentAction {
     message: string;
     retryable?: boolean;
   };
+}
+
+export type ConnectorPermission =
+  | 'calendar.read'
+  | 'calendar.write'
+  | 'music.control'
+  | 'news.read';
+
+export type ConnectorHealthStatus = 'healthy' | 'degraded' | 'offline';
+
+export interface ConnectorToolDefinition {
+  name: string;
+  args: ConnectorToolArgsDefinition[];
+  description: string;
+  permissions: ConnectorPermission[];
+}
+
+export interface ConnectorHealthSnapshot {
+  connectorId: string;
+  displayName: string;
+  description: string;
+  status: ConnectorHealthStatus;
+  message: string;
+  checkedAt: Date;
+  toolNames: string[];
+  permissions: ConnectorPermission[];
 }
 
 export interface MemoryFact {
@@ -232,8 +284,11 @@ export interface UserData {
   agentEvents?: AgentEvent[];
   agentActions?: AgentAction[];
   memoryFacts?: MemoryFact[];
+  connectorHealth?: ConnectorHealthSnapshot[];
+  calendarConnection?: CalendarConnectionState;
   musicState?: MusicState;
   newsState?: NewsState;
+  speechState?: SpeechCaptureState;
   timeBlocks: TimeBlock[]; // Weekly schedule templates
   notes?: Notes; // User notes
   settings: {
